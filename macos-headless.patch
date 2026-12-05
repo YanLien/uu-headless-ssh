@@ -2281,10 +2281,10 @@ index 0000000000000000000000000000000000000000..c163942ebb114b71c5f4dd493d03e8a4
 +}
 diff --git a/src/viewer/tools/file_ipc.rs b/src/viewer/tools/file_ipc.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7486b529632f88bb5d3f8bf92f073d6a4acd0f21
+index 0000000000000000000000000000000000000000..225f6cdc3bfc9947471591b9ad4c16c6af3dd310
 --- /dev/null
 +++ b/src/viewer/tools/file_ipc.rs
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,372 @@
 +//! File operations share the terminal peer and own a serialized transfer slot.
 +//! Dropped clients cancel their workers; shutdown still waits for cleanup.
 +use super::{
@@ -2369,6 +2369,10 @@ index 0000000000000000000000000000000000000000..7486b529632f88bb5d3f8bf92f073d6a
 +}
 +
 +impl Service {
++    pub fn diagnostics(&self) -> serde_json::Value {
++        serde_json::json!({"busy":self.gate.try_lock().is_err(),"usable":self.core.usable()})
++    }
++
 +    pub fn new(core: Files) -> Arc<Self> {
 +        Arc::new(Self {
 +            core: Arc::new(core),
@@ -2948,10 +2952,10 @@ index 997046445afab2ff76fb5a8e62f9fd8a9fa5f8c2..894e6c78428e47987b9db0905aad5179
                      if let Some(mut d)=open.remove(&index){
 diff --git a/src/viewer/tools/lifecycle.rs b/src/viewer/tools/lifecycle.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..94476bee5f6198b0a88f54c53ed7027f37efa1bd
+index 0000000000000000000000000000000000000000..59d2b61c8416b3f0a34582260a1268e439b09aea
 --- /dev/null
 +++ b/src/viewer/tools/lifecycle.rs
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,349 @@
 +//! A terminal created for one command belongs to that command. Keep cleanup
 +//! outside its cancellable I/O future so signaling errors cannot skip deletion.
 +use super::{
@@ -3206,6 +3210,30 @@ index 0000000000000000000000000000000000000000..94476bee5f6198b0a88f54c53ed7027f
 +}
 +
 +impl Registry {
++    /// A snapshot exposes session identity and cleanup phase, never command text.
++    pub fn diagnostics(&self) -> Value {
++        let sessions: Vec<Value> = self
++            .entries()
++            .into_iter()
++            .filter_map(|entry| {
++                let state = entry.state.lock().unwrap();
++                state.as_ref().map(|tracked| {
++                    serde_json::json!({
++                "session_id":tracked.owned.or(tracked.wire.filter(|id|tracked.existing && *id!=0)),
++                "wire_session_id":tracked.wire,"attached_existing":tracked.existing,
++                "ownership_confirmed":tracked.existing || tracked.owned.is_some(),
++                "cleanup_in_progress":entry.finishing.try_lock().is_err()})
++                })
++            })
++            .collect();
++        let mut snapshot=match &self.journal {
++            Some(journal)=>journal.diagnostics().unwrap_or_else(|_|serde_json::json!({"cleanup_records":null,"orphan_records":null,"diagnostic_error":"cleanup_records_unreadable"})),
++            None=>serde_json::json!({"cleanup_records":0,"orphan_records":0}),
++        };
++        snapshot["terminal_sessions"] = serde_json::json!(sessions);
++        snapshot
++    }
++
 +    /// Start one broker instance backed by its device's private durable journal.
 +    pub fn persistent(
 +        directory: &std::path::Path,
@@ -3298,10 +3326,10 @@ index 3fa50362e2245f13bb05859a441eb27b14fa6579..ff26f0519e2746634520d2c57a0bf2d8
  use crate::protocol::{decode_wire,WireValue};
 diff --git a/src/viewer/tools/recovery.rs b/src/viewer/tools/recovery.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..f1cf2c813ca2ea89291371a87feaea6452175ca8
+index 0000000000000000000000000000000000000000..a118b06896ee190b5c2e090dc112b89e4da19a00
 --- /dev/null
 +++ b/src/viewer/tools/recovery.rs
-@@ -0,0 +1,600 @@
+@@ -0,0 +1,610 @@
 +//! Durable terminal ownership metadata. No commands, output or credentials are
 +//! stored. Recovery matches account, controller and creation identity. Native
 +//! Windows process-state metadata needs a recorded ephemeral policy plus an
@@ -3531,6 +3559,16 @@ index 0000000000000000000000000000000000000000..f1cf2c813ca2ea89291371a87feaea64
 +}
 +
 +impl Journal {
++    /// Local metadata only; do not query the host or trigger recovery.
++    pub(super) fn diagnostics(&self) -> Result<Value, String> {
++        let _guard = self.0.gate.lock().unwrap();
++        let document = read(&self.0.directory, &self.0.device)?;
++        Ok(
++            json!({"device_id":self.0.device,"cleanup_records":document.records.len(),
++            "orphan_records":document.records.iter().filter(|record|record.owner!=self.0.owner).count()}),
++        )
++    }
++
 +    /// The caller holds the device startup lock before creating writable state.
 +    pub fn open(
 +        directory: &Path,
@@ -4918,10 +4956,10 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..9ea9b3570eec4e47f672fd163ea215a5
  }
  
 diff --git a/src/viewer/tools/terminal_ipc.rs b/src/viewer/tools/terminal_ipc.rs
-index addf567fdd4aa99a4992025e14d3016222a0be34..83d1ca826282ce229e199acbefcbeb2d274f36af 100644
+index addf567fdd4aa99a4992025e14d3016222a0be34..a2b37abb1408fa9a46dd6a3da17765592074f785 100644
 --- a/src/viewer/tools/terminal_ipc.rs
 +++ b/src/viewer/tools/terminal_ipc.rs
-@@ -1,59 +1,484 @@
+@@ -1,59 +1,506 @@
 -//! Local TTY clients share the list process's Terminal; no cloud credentials cross IPC.
 -use super::{terminal::{Terminal,Event},cli};
 -use std::{path::{Path,PathBuf},sync::Arc};
@@ -5007,6 +5045,14 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..83d1ca826282ce229e199acbefcbeb2d
 +    Close,
 +
 +    Error,
++
++    Inspect,
++
++    Snapshot(serde_json::Value),
++
++    Features,
++
++    Capabilities(serde_json::Value),
 +
 +    Ping,
 +
@@ -5211,6 +5257,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..83d1ca826282ce229e199acbefcbeb2d
 +        let mut clients = JoinSet::new();
 +        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 +        let (stop, mut stopping) = mpsc::channel::<(UnixStream, bool)>(4);
++        let started = tokio::time::Instant::now();
 +        let mut idle = tokio::time::Instant::now() + idle_timeout;
 +        loop {
 +            tokio::select! {
@@ -5223,13 +5270,26 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..83d1ca826282ce229e199acbefcbeb2d
 +                    let files=self.files.clone();
 +                    clients.spawn(async move{
 +                        let first=tokio::time::timeout(super::TIMEOUT,read(&mut socket)).await;
++                        let passive=!matches!(&first,Ok(Ok(message)) if !matches!(message,Message::Inspect|Message::Features|Message::Ping));
 +                        match first {
++                            Ok(Ok(Message::Inspect))=>{
++                                let mut snapshot=registry.diagnostics();
++                                snapshot["state"]=serde_json::json!("connected");
++                                snapshot["uptime_seconds"]=serde_json::json!(started.elapsed().as_secs());
++                                snapshot["local_clients"]=serde_json::json!(presence.0.load(std::sync::atomic::Ordering::SeqCst).saturating_sub(1));
++                                snapshot["files"]=files.as_ref().map(|files|files.diagnostics()).unwrap_or(serde_json::Value::Null);
++                                let _=write(&mut socket,&Message::Snapshot(snapshot)).await;
++                            },
++                            Ok(Ok(Message::Features))=>{
++                                let _=write(&mut socket,&Message::Capabilities(serde_json::json!({"protocol_version":1,"exec":true,"files":files.is_some(),"status":true}))).await;
++                            },
 +                            Ok(Ok(Message::File(request)))=>{let _presence=presence;if let Some(files)=files{files.serve(socket,request).await;}else{let _=write(&mut socket,&Message::Failure("File service unavailable".into())).await;}},
 +                            Ok(Ok(Message::Disconnect))=>{drop(presence);let _=stop.send((socket,false)).await;},
 +                            Ok(Ok(Message::Recover))=>{drop(presence);let _=stop.send((socket,true)).await;},
 +                            Ok(Ok(first))=>{let _presence=presence;let _=serve_first(socket,first,t,opening,active,output,Some(registry)).await;},
 +                            _=>{},
 +                        }
++                        !passive
 +                    });
 +                },
 +                Some((mut socket,recover))=stopping.recv()=>{
@@ -5264,8 +5324,8 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..83d1ca826282ce229e199acbefcbeb2d
 +                    let _=write(&mut socket,&response).await;
 +                    return Ok(());
 +                },
-+                _=clients.join_next(),if !clients.is_empty()=>{
-+                    if clients.is_empty(){idle=tokio::time::Instant::now()+idle_timeout;}
++                completed=clients.join_next(),if !clients.is_empty()=>{
++                    if matches!(completed,Some(Ok(true))){idle=tokio::time::Instant::now()+idle_timeout;}
 +                },
 +                _=tokio::time::sleep_until(idle),if clients.is_empty()=>return Ok(()),
 +            }
@@ -5456,7 +5516,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..83d1ca826282ce229e199acbefcbeb2d
          let _reader=super::Abort(tokio::spawn(async move{loop{
              let message=read(&mut r).await;let failed=message.is_err();
              if tx.send(message).await.is_err() || failed{break}
-@@ -71,82 +496,1004 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
+@@ -71,82 +518,1036 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
              },
          }}Ok(())
      }.await;
@@ -5808,8 +5868,19 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..83d1ca826282ce229e199acbefcbeb2d
 +            let _relay = super::super::Abort(tokio::spawn(async move {
 +                while let Some(e) = events.recv().await {
 +                    let _ = sender.send(e);
-+                }
-+            }));
+                 }
+             }));
+-            let opening=Arc::new(Mutex::new(()));let active:Sessions=Default::default();let mut clients=Vec::new();let mut tasks=Vec::new();
+-            for _ in 0..2{
+-                let(mut client,server)=tokio::io::duplex(4096);
+-                let(t,opening,active,events)=(t.clone(),opening.clone(),active.clone(),output.subscribe());
+-                tasks.push(tokio::spawn(serve(server,t,opening,active,events)));
+-                write(&mut client,&Message::Open{session:None,cols:80,rows:24}).await.unwrap();
+-                let Message::Ready(id)=read(&mut client).await.unwrap()else{panic!()};clients.push((client,id));
+-            }
+-            let(mut first,id)=clients.remove(0);write(&mut first,&Message::Close).await.unwrap();
+-            assert_eq!(closes.recv().await.unwrap(),id);tasks.remove(0).await.unwrap().unwrap();
+-            let(mut second,id)=clients.remove(0);
 +            let (closed, mut closes) = mpsc::channel(8);
 +            let _host = super::super::Abort(tokio::spawn(async move {
 +                let mut next = 40;
@@ -5829,19 +5900,8 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..83d1ca826282ce229e199acbefcbeb2d
 +                        _ => panic!("Unexpected remote request"),
 +                    };
 +                    input.send((BINARY, reply)).await.unwrap();
-                 }
-             }));
--            let opening=Arc::new(Mutex::new(()));let active:Sessions=Default::default();let mut clients=Vec::new();let mut tasks=Vec::new();
--            for _ in 0..2{
--                let(mut client,server)=tokio::io::duplex(4096);
--                let(t,opening,active,events)=(t.clone(),opening.clone(),active.clone(),output.subscribe());
--                tasks.push(tokio::spawn(serve(server,t,opening,active,events)));
--                write(&mut client,&Message::Open{session:None,cols:80,rows:24}).await.unwrap();
--                let Message::Ready(id)=read(&mut client).await.unwrap()else{panic!()};clients.push((client,id));
--            }
--            let(mut first,id)=clients.remove(0);write(&mut first,&Message::Close).await.unwrap();
--            assert_eq!(closes.recv().await.unwrap(),id);tasks.remove(0).await.unwrap().unwrap();
--            let(mut second,id)=clients.remove(0);
++                }
++            }));
 +            let opening = Arc::new(Mutex::new(()));
 +            let active: Sessions = Default::default();
 +            let mut clients = Vec::new();
@@ -6268,6 +6328,38 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..83d1ca826282ce229e199acbefcbeb2d
 +        })
 +        .await
 +        .unwrap();
++    }
++
++    /// Status/capability polls are local and passive: they allocate no terminal
++    /// and cannot keep an otherwise idle shared connection alive indefinitely.
++    #[tokio::test]
++    async fn passive_status_polls_do_not_extend_the_idle_lifetime() {
++        let fixture = ScopedFixture::new(false);
++        let server = Server::new().unwrap();
++        let path = server.path.clone();
++        let task = tokio::spawn(server.run_headless_idle(
++            fixture.terminal.clone(),
++            fixture.output.clone(),
++            fixture.registry.clone(),
++            std::time::Duration::from_millis(60),
++        ));
++        tokio::time::timeout(std::time::Duration::from_secs(1), async {
++            while !task.is_finished() {
++                let Ok(mut socket) = UnixStream::connect(&path).await else {
++                    break;
++                };
++                write(&mut socket, &Message::Inspect).await.unwrap();
++                if let Ok(Message::Snapshot(value)) = read(&mut socket).await {
++                    assert_eq!(value["local_clients"], 0);
++                    assert_eq!(value["terminal_sessions"], serde_json::json!([]));
++                }
++                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
++            }
++            task.await.unwrap().unwrap();
++        })
++        .await
++        .expect("passive queries prolonged an idle connection");
++        assert!(fixture.trace.lock().unwrap().is_empty());
 +    }
 +
 +    /// Ping, list and explicit termination are management operations; none may

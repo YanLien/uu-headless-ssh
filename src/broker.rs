@@ -192,6 +192,146 @@ pub(crate) fn ensure(root: &Path, device: &str) -> Result<PathBuf, String> {
     Ok(socket)
 }
 
+/// Reject a stale broker's unsupported operation before allocating resources.
+/// Capability discovery uses only the already-established local connection.
+pub(crate) fn require_feature(socket: &Path, feature: &str) -> Result<(), String> {
+    let response = request(socket, &json!("Features"), Duration::from_secs(2));
+    if response.is_ok_and(|value| value["Capabilities"][feature] == true) {
+        Ok(())
+    } else {
+        Err("现有后台不支持此功能；请结束本地任务并断开空闲连接后重试 / The existing broker lacks this feature; finish local tasks and disconnect its idle connection before retrying".into())
+    }
+}
+
+/// Inspection neither creates runtime paths/locks nor opens a UU connection.
+pub(crate) fn status(device: &str) -> Result<Value, String> {
+    let directory = crate::platform::runtime_directory();
+    if !inspect_directory(&directory)? {
+        return Ok(json!({"state":"stopped","local_clients":0}));
+    }
+    let hash = format!("{:x}", Sha256::digest(device.as_bytes()));
+    inspect_connection(&directory, &hash[..20])
+}
+
+/// Enumerate only this user's recognized socket/lock names. Old lock files do
+/// not count as live connections; no credentials or configured targets are read.
+pub(crate) fn connections() -> Result<Value, String> {
+    let directory = crate::platform::runtime_directory();
+    if !inspect_directory(&directory)? {
+        return Ok(json!({"connections":[],"active_count":0}));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(&directory).map_err(|_| "Cannot inspect connections")? {
+        let entry = entry.map_err(|_| "Cannot inspect connection entry")?;
+        let path = entry.path();
+        if !matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("sock" | "lock")
+        ) {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.len() == 20 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            names.insert(name.to_owned());
+        }
+    }
+    let mut rows = Vec::new();
+    for name in names {
+        let row = inspect_connection(&directory, &name)?;
+        if row["state"] != "stopped" || row["stale_socket"] == true {
+            rows.push(row);
+        }
+    }
+    let active = rows
+        .iter()
+        .filter(|row| row["state"] == "connected")
+        .count();
+    Ok(json!({"connections":rows,"active_count":active}))
+}
+
+fn inspect_directory(directory: &Path) -> Result<bool, String> {
+    let metadata = match std::fs::symlink_metadata(directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err("Cannot inspect connection directory".into()),
+    };
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("连接目录权限不安全 / Connection directory is not private".into());
+    }
+    Ok(true)
+}
+
+fn inspect_connection(directory: &Path, name: &str) -> Result<Value, String> {
+    let lock = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(directory.join(format!("{name}.lock")))
+    {
+        Ok(lock) => Some(lock),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err("Cannot inspect connection lock".into()),
+    };
+    let held = if let Some(lock) = &lock {
+        let metadata = lock.metadata().map_err(|_| "Cannot stat connection lock")?;
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err("Connection lock is not private".into());
+        }
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            // Release our probe before any IPC: its owner may be starting now.
+            unsafe {
+                libc::flock(lock.as_raw_fd(), libc::LOCK_UN);
+            }
+            false
+        } else if matches!(
+            std::io::Error::last_os_error().kind(),
+            std::io::ErrorKind::WouldBlock
+        ) {
+            true
+        } else {
+            return Err("Cannot inspect connection lock state".into());
+        }
+    } else {
+        false
+    };
+    let socket = directory.join(format!("{name}.sock"));
+    let exists = match std::fs::symlink_metadata(&socket) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_socket()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.mode() & 0o077 != 0
+            {
+                return Err("Connection socket is not private".into());
+            }
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err("Cannot inspect connection socket".into()),
+    };
+    let mut report = if exists {
+        match request(&socket, &json!("Inspect"), Duration::from_secs(2)) {
+            Ok(value) if value["Snapshot"].is_object() => value["Snapshot"].clone(),
+            _ if held => {
+                json!({"state":"running_status_unavailable","diagnostic_error":"broker_unresponsive_or_incompatible"})
+            }
+            _ => json!({"state":"stopped","stale_socket":true,"local_clients":0}),
+        }
+    } else if held {
+        json!({"state":"starting_or_closing","local_clients":null})
+    } else {
+        json!({"state":"stopped","local_clients":0})
+    };
+    report["connection_id"] = json!(name);
+    Ok(report)
+}
+
 /// Local record removal is explicit and runs only while this device's broker
 /// is absent. Holding the same startup flock closes the check/startup race.
 pub(crate) fn without_connection<T>(
@@ -326,6 +466,62 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     };
+
+    /// Inspecting a stopped target leaves its runtime paths untouched; a held
+    /// startup lock is reported without connecting to UU or creating a socket.
+    #[test]
+    fn local_inspection_preserves_stopped_and_starting_paths() {
+        let directory = Directory::new();
+        let name = "aaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(
+            inspect_connection(&directory.0, name).unwrap()["state"],
+            "stopped"
+        );
+        assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0);
+        let lock = private_lock(&directory.0.join(format!("{name}.lock"))).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert_eq!(
+            inspect_connection(&directory.0, name).unwrap()["state"],
+            "starting_or_closing"
+        );
+        assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
+    }
+
+    /// A kernel IPC substitute returns status/capabilities only. No remote task
+    /// can be created by either inspection or a rejected unsupported operation.
+    #[test]
+    fn local_inspection_reads_snapshot_and_rejects_missing_features() {
+        let directory = Directory::new();
+        let name = "bbbbbbbbbbbbbbbbbbbb";
+        let path = directory.0.join(format!("{name}.sock"));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let service = std::thread::spawn(move || {
+            for (expected, response) in [
+                (
+                    json!("Inspect"),
+                    json!({"Snapshot":{"state":"connected","local_clients":2}}),
+                ),
+                (json!("Features"), json!({"Capabilities":{"exec":false}})),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert_eq!(receive(&mut stream).unwrap(), expected);
+                let bytes = serde_json::to_vec(&response).unwrap();
+                stream
+                    .write_all(&(bytes.len() as u32).to_be_bytes())
+                    .unwrap();
+                stream.write_all(&bytes).unwrap();
+            }
+        });
+        let report = inspect_connection(&directory.0, name).unwrap();
+        assert_eq!(report["local_clients"], 2);
+        assert!(require_feature(&path, "exec").is_err());
+        service.join().unwrap();
+        assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
+    }
 
     /// This test process can act as a Ping-only fake broker. It inherits the
     /// real flock and deliberately delays bind to expose competing launchers.

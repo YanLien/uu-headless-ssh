@@ -36,6 +36,9 @@ class FileRemote(Remote):
                     connection.settimeout(5)
                     first = read_frame(connection)
                     self.operations.append(first if isinstance(first, str) else 'request')
+                    if first == 'Features':
+                        write_frame(connection, {'Capabilities': {'protocol_version': 1, 'exec': True, 'files': True}})
+                        continue
                     if first == 'Ping':
                         write_frame(connection, {'Pong': 1})
                         continue

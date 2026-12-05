@@ -107,6 +107,10 @@ fn sessions(rows: &[Value], json: bool) {
 
 fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> {
     platform::supported()?;
+    if options.action == Action::Connections {
+        println!("{}", broker::connections()?);
+        return Ok(());
+    }
     if options.action == Action::Devices {
         catalog::print_devices(&catalog::devices(root)?, options.json);
         return Ok(());
@@ -154,6 +158,13 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
         } else {
             inspect()?
         };
+        println!("{report}");
+        return Ok(());
+    }
+    if options.action == Action::Status {
+        let mut report = broker::status(&route.device)?;
+        report["target"] = json!(route.name);
+        report["device_id"] = json!(route.device);
         println!("{report}");
         return Ok(());
     }
@@ -223,6 +234,11 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
         None
     };
     let socket = broker::ensure(root, &route.device)?;
+    match &options.action {
+        Action::Exec(_) => broker::require_feature(&socket, "exec")?,
+        Action::File(_) => broker::require_feature(&socket, "files")?,
+        _ => {}
+    }
     let mut command = Command::new(executable);
     let mut inherited_route = None;
     let check = matches!(options.action, Action::Check | Action::LegacySsh(true));
@@ -319,7 +335,12 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
                 command.arg("terminal-local").arg(&socket);
             }
         }
-        Action::Devices | Action::Targets | Action::Disconnect | Action::Cleanup(_) => {
+        Action::Devices
+        | Action::Targets
+        | Action::Disconnect
+        | Action::Cleanup(_)
+        | Action::Status
+        | Action::Connections => {
             unreachable!("handled before connection")
         }
     }

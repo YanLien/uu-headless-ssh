@@ -80,6 +80,19 @@ uu put linux ./archive.tar /home/user/archive.tar
 
 SIGINT / SIGTERM / SIGHUP 或超时会取消所属传输并等待清理确认，退出码分别为 130 / 124。JSON 包含 `ok`、`cancelled`、`timed_out`、`cleanup_confirmed`、`entries` 和 `error`。取消未获确认时退出 1，文件通道停止接受新任务，需结束空闲连接后重连。每个连接串行处理文件任务，另一个文件任务立即收到忙碌提示；终端可以同时使用。
 
+## 本机连接状态
+
+```sh
+uu status windows --json
+uu connections --json
+```
+
+`status` 返回指定目标使用的本机连接快照，`connections` 枚举本用户的后台。两者不读取登录、不加入信令房间、不新建 Shell，不创建运行目录或锁文件，也不会通过持续轮询延长空闲连接寿命。SSH 别名显示其 UU 跳板后台的状态。
+
+快照包含 `state`、`uptime_seconds`、`local_clients`、`terminal_sessions`、`cleanup_records`、`orphan_records` 与文件通道的 `busy` / `usable`。会话只显示编号、归属及是否正在清理，不包含命令、输出或登录信息。`local_clients` 是当时的本地请求数，不是远端官方客户端清单。
+
+`stopped` 表示未发现可用后台，`starting_or_closing` 表示设备锁占用但 socket 尚不可用，`running_status_unavailable` 表示后台仍持锁但无法取得兼容快照。遗留 socket 单独标记 `stale_socket`，查询不删除它。旧后台不支持新操作时会在创建任务前拒绝，提示先结束本地任务并断开空闲连接。
+
 ## 保存目标别名
 
 复制模板并填写设备 ID：

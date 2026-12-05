@@ -19,6 +19,8 @@ pub const HELP: &str = "uu — 通过 UU 连接远端终端 / Remote terminals o
   uu cleanup [TARGET]                补清确认归属的残留会话 / Recover owned orphaned sessions\n\
   uu cleanup [TARGET] --list         离线查看清理记录 / Inspect local cleanup records\n\
   uu cleanup TARGET --forget RECORD  忘记指定本地记录 / Forget a reviewed local record\n\
+  uu status [TARGET] [--json]         本机连接状态 / Inspect local connection\n\
+  uu connections [--json]             全部本机连接 / Inspect all local connections\n\
   uu check [TARGET]                   检查连接，返回 JSON / Check connection as JSON\n\n\
 TARGET 可以是配置别名或 UU 设备 ID；省略时使用默认目标。\n\
 TARGET is a configured alias or UU device ID; omitted targets use the default.\n\
@@ -36,6 +38,10 @@ pub enum Action {
     Close(Vec<u32>),
 
     Check,
+
+    Status,
+
+    Connections,
 
     Disconnect,
 
@@ -206,6 +212,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             Action::Close(ids.iter().map(|id| session(id)).collect::<Result<_, _>>()?),
             Some((*target).to_owned()),
         ),
+        ["status"] => (Action::Status, None),
+        ["status", target] => (Action::Status, Some((*target).into())),
+        ["connections"] => (Action::Connections, None),
         ["check"] => (Action::Check, None),
         ["check", target] => (Action::Check, Some((*target).to_owned())),
         ["terminal"] => (Action::Connect, None),
@@ -226,11 +235,20 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         .as_ref()
         .is_some_and(|target| target.starts_with('-'))
         || device.is_some() && target.is_some()
-        || device.is_some() && matches!(action, Action::Devices | Action::Targets)
+        || device.is_some()
+            && matches!(
+                action,
+                Action::Devices | Action::Targets | Action::Connections
+            )
         || json
             && !matches!(
                 action,
-                Action::Devices | Action::Targets | Action::Sessions | Action::Cleanup(_)
+                Action::Devices
+                    | Action::Targets
+                    | Action::Sessions
+                    | Action::Cleanup(_)
+                    | Action::Status
+                    | Action::Connections
             )
     {
         return Err(HELP.into());

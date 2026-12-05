@@ -143,6 +143,17 @@ class TargetCliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(endpoint.messages, ["Ping", "List"])
 
+    def test_unconfigured_direct_linux_does_not_fall_back_to_windows_ssh(self):
+        """Old flat config exposes its jump route under an explicit legacy name."""
+        with Endpoint() as endpoint, tempfile.TemporaryDirectory(prefix="uu-target-", dir="/private/tmp") as temporary:
+            config = Path(temporary) / "config.json"
+            config.write_text(json.dumps({"uu_device_id": endpoint.device, "ssh_host": "192.0.2.10",
+                                          "ssh_user": "test", "ssh_port": 22}))
+            result = self.run_cli("check", "linux", "--config", str(config))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIs(json.loads(result.stdout)["ok"], False)
+            self.assertEqual(endpoint.messages, [], "must fail before connecting to the Windows gateway")
+
     def test_disconnect_uses_existing_ipc_without_starting_another_connection(self):
         """The stop command talks only to the existing local fake endpoint."""
         with Endpoint() as endpoint:

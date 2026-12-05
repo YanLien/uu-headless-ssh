@@ -25,7 +25,9 @@ fn connection(config: &Config, options: &Options) -> Result<Connection, String> 
     let mut route = if matches!(options.action, Action::LegacySsh(_)) {
         match config.resolve(None) {
             Ok(route) if route.ssh.is_some() => route,
-            _ => config.resolve(Some("linux"))?,
+            _ => config
+                .resolve(Some("linux-via-windows"))
+                .or_else(|_| config.resolve(Some("linux")))?,
         }
     } else if let Some(device) = &options.legacy_device {
         Config::default().resolve(Some(device))?

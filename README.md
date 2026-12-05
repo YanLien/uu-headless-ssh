@@ -1,6 +1,8 @@
 # uu-headless
 
-通过 UU 连接远端命令行。使用目标名称或 UU 设备 ID，Windows、Linux 共用 `uu connect` 入口，全程使用文本协议。
+目标是让支持相应能力的设备通过 UU 互相连接，使用统一的 `uu connect` 入口访问远端终端。
+
+**当前控制端实现仅支持 macOS。** Mac 可以选择 Windows 或兼容 Linux UU 被控端作为独立目标；Linux 直接连接使用其自己的 UU 设备 ID。Windows、Linux 作为控制端的适配尚未实现。
 
 ```sh
 uu devices                 # 获取设备名称、ID、在线状态
@@ -64,7 +66,27 @@ uu connect                 # 使用默认目标
 
 `--config PATH` 或 `UU_HEADLESS_CONFIG` 可以指定其他配置位置。默认读取安装目录中的 `config.json`，从其他工作目录或短命令符号链接启动时也使用同一份配置。
 
-需要通过已有 Windows 设备到达下游 Linux 时，可增加可选路线：
+Windows 和 Linux 均已在 UU 账号中上线时，分别保存它们自己的设备 ID：
+
+```json
+{
+  "version": 2,
+  "default": "windows",
+  "targets": {
+    "windows": { "device_id": "WINDOWS_UU_DEVICE_ID" },
+    "linux": { "device_id": "LINUX_UU_DEVICE_ID" }
+  }
+}
+```
+
+```sh
+uu connect windows          # Mac → UU → Windows PowerShell
+uu connect linux            # Mac → UU → Linux Shell
+```
+
+Linux 必须运行支持 UU 终端协议的被控端并在账号中可见。只存在 SSH 地址的 Linux 不能直接作为 UU 设备连接。
+
+旧的 Windows SSH 跳板仍可通过明确命名的兼容路线使用：
 
 ```json
 {
@@ -72,7 +94,7 @@ uu connect                 # 使用默认目标
   "default": "windows",
   "targets": {
     "windows": { "device_id": "YOUR_UU_DEVICE_ID" },
-    "linux": {
+    "linux-via-windows": {
       "via": "windows",
       "ssh": { "host": "192.0.2.10", "user": "linuxuser", "port": 22 }
     }
@@ -82,12 +104,12 @@ uu connect                 # 使用默认目标
 
 ```sh
 uu connect windows
-uu connect linux
+uu connect linux-via-windows
 ```
 
 第二个目标仍走 **本机 → UU → Windows → SSH → Linux**。当前跳板适配 Windows PowerShell，SSH 认证及可信主机密钥需要在 Windows 上配置。连接启用 `BatchMode=yes` 和 `StrictHostKeyChecking=yes`。本机不会绕过指定 UU 路线直连 Linux。
 
-旧平面配置不必改写：程序自动将它解释为 `windows` 和可选的 `linux` 目标。原来的 Python 入口及 `uu-headless ssh` 等命令继续兼容。
+旧平面配置不必改写：程序自动将它解释为 `windows` 和可选的 `linux-via-windows` 目标；不会把旧跳板隐式绑定到 `linux` 名称。原来的 Python 入口及 `uu-headless ssh` 等命令继续兼容。
 
 ## 多终端与会话清理
 
@@ -135,7 +157,7 @@ uu check linux
 
 2026-11-14 的迁移前版本验证过 Windows 多终端隔离和经 Windows SSH 的真实链路。2026-12-05 新设备查询已实际读取到账号设备；命名目标、继承描述符、会话管理与主动断开使用本地模拟和真实本地 socket / PTY 验证。历史实机结果不作为新版本全部路线已实测的证明。
 
-当前本地验证共 244 项通过：216 项协议 viewer 测试、12 项原生入口测试、16 项构建与命令集成测试；原生入口通过 Clippy 检查。另有一个只供子进程测试调用的夹具按设计不单独执行。
+当前本地验证共 245 项通过：216 项协议 viewer 测试、12 项原生入口测试、17 项构建与命令集成测试；原生入口通过 Clippy 检查。另有一个只供子进程测试调用的夹具按设计不单独执行。
 
 ```sh
 cargo test --locked --target-dir .build/native

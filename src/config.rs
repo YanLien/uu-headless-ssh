@@ -153,7 +153,7 @@ impl Config {
                         .ok_or("Invalid SSH port")?,
                 };
                 targets.insert(
-                    "linux".into(),
+                    "linux-via-windows".into(),
                     Target {
                         device_id: None,
                         via: Some("windows".into()),
@@ -256,8 +256,8 @@ mod tests {
     fn fixture() -> Value {
         json!({"version":2,"default":"pc","targets":{
             "pc":{"device_id":"aaaaaaaaaaaaaaaa"},
-            "linux":{"via":"pc","ssh":{"host":"192.0.2.10","user":"test"}},
-            "linux-direct":{"device_id":"bbbbbbbbbbbbbbbb"}}})
+            "linux-via-windows":{"via":"pc","ssh":{"host":"192.0.2.10","user":"test"}},
+            "linux":{"device_id":"bbbbbbbbbbbbbbbb"}}})
     }
 
     /// The endpoint name selects its route; a Linux alias never silently makes
@@ -266,11 +266,14 @@ mod tests {
     fn named_destinations_resolve_to_the_correct_uu_device() {
         let config = Config::parse(fixture()).unwrap();
         assert_eq!(config.resolve(None).unwrap().device, "aaaaaaaaaaaaaaaa");
-        let route = config.resolve(Some("linux")).unwrap();
+        let route = config.resolve(Some("linux-via-windows")).unwrap();
         assert_eq!(route.device, "aaaaaaaaaaaaaaaa");
         assert_eq!(route.via.as_deref(), Some("pc"));
         assert_eq!(route.backend_route().unwrap()["ssh_port"], 22);
-        assert!(config.resolve(Some("linux-direct")).unwrap().ssh.is_none());
+        let linux = config.resolve(Some("linux")).unwrap();
+        assert_eq!(linux.device, "bbbbbbbbbbbbbbbb");
+        assert!(linux.backend_route().is_none());
+        assert!(linux.via.is_none());
         assert_eq!(
             Config::default()
                 .resolve(Some("cccccccccccccccc"))
@@ -286,8 +289,17 @@ mod tests {
         let config = Config::parse(json!({"uu_device_id":"aaaaaaaaaaaaaaaa","ssh_host":"192.0.2.10","ssh_user":"test","ssh_port":2222})).unwrap();
         assert!(config.resolve(None).unwrap().ssh.is_none());
         assert_eq!(
-            config.resolve(Some("linux")).unwrap().ssh.unwrap().port,
+            config
+                .resolve(Some("linux-via-windows"))
+                .unwrap()
+                .ssh
+                .unwrap()
+                .port,
             2222
+        );
+        assert!(
+            config.resolve(Some("linux")).is_err(),
+            "an old SSH route must not impersonate a direct Linux UU device"
         );
     }
 
@@ -297,13 +309,13 @@ mod tests {
     fn invalid_routes_fail_before_connection() {
         for target in [
             json!({"via":"missing","ssh":{"host":"host","user":"test"}}),
-            json!({"via":"linux","ssh":{"host":"host","user":"test"}}),
+            json!({"via":"linux-via-windows","ssh":{"host":"host","user":"test"}}),
             json!({"device_id":"bbbbbbbbbbbbbbbb","via":"pc","ssh":{"host":"host","user":"test"}}),
             json!({"via":"pc","ssh":{"host":"host;exit","user":"test"}}),
             json!({"device_id":"bbbbbbbbbbbbbbbb","password":"never-accepted"}),
         ] {
             let mut value = fixture();
-            value["targets"]["linux"] = target;
+            value["targets"]["linux-via-windows"] = target;
             assert!(Config::parse(value).is_err());
         }
         let mut future = fixture();

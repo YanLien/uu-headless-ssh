@@ -1,15 +1,16 @@
 [package]
 name = "uu-headless"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Native macOS launcher for a shared UU terminal and SSH through Windows"
+description = "Connect to named remote targets over UU Remote terminal connections"
 
 [workspace]
 exclude = [".build/upstream"]
 
 [dependencies]
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 

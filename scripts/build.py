@@ -70,6 +70,7 @@ def main():
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument("--release", action="store_true", help="Use optimized binaries (the default).")
     profiles.add_argument("--debug", action="store_true", help="Use a faster, unoptimized development build.")
+    parser.add_argument("--install", action="store_true", help="Install the uu entry in ~/.local/bin.")
     args = parser.parse_args()
     if sys.platform != "darwin":
         raise RuntimeError("This launcher currently supports macOS only")
@@ -81,6 +82,22 @@ def main():
     with (cache / "build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         build(not args.debug)
+        if args.install:
+            install_entry()
+
+
+def install_entry():
+    """Add the short entry without replacing an unrelated installed command."""
+    directory = Path.home() / ".local/bin"
+    directory.mkdir(parents=True, exist_ok=True)
+    entry = directory / "uu"
+    target = ROOT / "bin/uu-headless"
+    if entry.is_symlink() and entry.resolve() == target.resolve():
+        return
+    if entry.exists() or entry.is_symlink():
+        raise RuntimeError("~/.local/bin/uu already exists; it was preserved")
+    entry.symlink_to(target)
+    print("Installed:", entry)
 
 
 def build(release):
@@ -128,6 +145,9 @@ def build(release):
     for name in ["uu-headless-login", "uuremote-viewer", "uu-headless"]:
         (destination / (name + ".new")).replace(destination / name)
         print("Built:", destination / name)
+    alias = destination / "uu"
+    if not alias.exists() and not alias.is_symlink():
+        alias.symlink_to("uu-headless")
 
 
 if __name__ == "__main__":

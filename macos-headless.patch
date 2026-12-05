@@ -14,6 +14,98 @@ index 13302ad2099aa7c3f734997e0b9c95d387f51e45..431d5413ba9052ffc448ffcdd0e9b289
              .iter().filter(|(_, v)| v.is_empty()).map(|(k, _)| *k).collect();
          if missing.is_empty() { Ok(creds) } else { Err(format!("missing credential settings: {}", missing.join(", "))) }
      }
+diff --git a/src/viewer/devices.rs b/src/viewer/devices.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b588f5831947d0c2caecd1666e17d04a261491f8
+--- /dev/null
++++ b/src/viewer/devices.rs
+@@ -0,0 +1,75 @@
++//! Device identities are user-requested output, not account metadata dumps.
++use serde_json::{json, Value};
++use std::collections::BTreeMap;
++
++pub fn rows(data: &Value) -> Result<Vec<Value>, String> {
++    let mut devices = BTreeMap::new();
++    let mut recognized = false;
++    let current = data
++        .pointer("/current_device/device_id")
++        .and_then(Value::as_str);
++    for (key, shared) in [
++        ("my_binded_devices", false),
++        ("others_shared_devices", true),
++    ] {
++        let Some(group) = data.get(key) else {
++            continue;
++        };
++        let group = group.as_array().ok_or("Invalid device list schema")?;
++        recognized = true;
++        for device in group {
++            let id = device["device_id"]
++                .as_str()
++                .filter(|id| !id.is_empty() && id.len() <= 64)
++                .ok_or("Missing device identity")?;
++            let name: String = device["alias"]
++                .as_str()
++                .unwrap_or("")
++                .chars()
++                .filter(|c| !c.is_control())
++                .take(100)
++                .collect();
++            let online = match device["status"].as_str() {
++                Some("CONNECTED") => Some(true),
++                Some("DISCONNECTED") => Some(false),
++                _ => None,
++            };
++            devices.entry(id.to_owned()).or_insert_with(||json!({"id":id,"name":name,
++                "online":online,"platform":device["platform"].as_i64(),"shared":shared,"current":current==Some(id)}));
++        }
++    }
++    if !recognized {
++        return Err("Invalid device list schema".into());
++    }
++    Ok(devices.into_values().collect())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Simulated REST metadata includes credential fields. Only whitelisted
++    /// identities escape, and duplicate device records produce one display row.
++    #[test]
++    fn device_output_is_whitelisted_and_duplicate_devices_are_merged() {
++        let data = json!({"current_device":{"device_id":"a"},"token":"SENTINEL_ACCOUNT_SECRET",
++            "my_binded_devices":[{"device_id":"a","alias":"PC\u{1b}[31m\n","status":"CONNECTED","platform":1,"token":"SENTINEL_DEVICE_SECRET"}],
++            "others_shared_devices":[{"device_id":"a","alias":"duplicate"},{"device_id":"b","alias":"Other","status":"DISCONNECTED"}]});
++        let rows = rows(&data).unwrap();
++        assert_eq!(rows.len(), 2);
++        assert_eq!(rows[0]["online"], true);
++        assert_eq!(rows[0]["shared"], false);
++        assert_eq!(rows[0]["current"], true);
++        let output = serde_json::to_string(&rows).unwrap();
++        assert!(!output.contains("SENTINEL"));
++        assert!(!output.contains("\\u001b"));
++    }
++
++    /// Unknown layouts fail explicitly; a recognized empty list is legitimate.
++    #[test]
++    fn unknown_device_list_schema_is_not_an_empty_success() {
++        assert!(rows(&json!({"unexpected":[]})).is_err());
++        assert!(rows(&json!({"my_binded_devices":{}})).is_err());
++        assert!(rows(&json!({"my_binded_devices":[]})).unwrap().is_empty());
++    }
++}
+diff --git a/src/viewer/mod.rs b/src/viewer/mod.rs
+index 608ace38895eb614442f314452f766f4ae4e4a7a..51266028ca50cde35dcbd69c9f25f8e39e7d34cf 100644
+--- a/src/viewer/mod.rs
++++ b/src/viewer/mod.rs
+@@ -1,5 +1,6 @@
+ //! Opt-in controller session; independent of the host room and peer lifecycle.
+ pub mod api;
++pub mod devices;
+ pub mod assist;
+ pub mod wire;
+ pub mod signal;
 diff --git a/src/viewer/session.rs b/src/viewer/session.rs
 index e850812138da1cb686b488a7c43bdc9ff84fb4c6..0e9e9c575f20037f409ae0fc7f041f1f563ef4f2 100644
 --- a/src/viewer/session.rs
@@ -1272,10 +1364,10 @@ index 3fa50362e2245f13bb05859a441eb27b14fa6579..4ddab4a7f3efcab101e4aa1e833740f2
  use crate::protocol::{decode_wire,WireValue};
 diff --git a/src/viewer/tools/ssh.rs b/src/viewer/tools/ssh.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..f63bf9eae385db9a0abe16bcb4c7101ad433d152
+index 0000000000000000000000000000000000000000..b56505d818da037d62e69ecbd3d217f7b48b5742
 --- /dev/null
 +++ b/src/viewer/tools/ssh.rs
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,359 @@
 +//! Auto-SSH observes terminal output only until the PowerShell prompt appears.
 +//! It sends input through the existing Rust client: no nested PTY or output log.
 +use serde::Deserialize;
@@ -1284,6 +1376,8 @@ index 0000000000000000000000000000000000000000..f63bf9eae385db9a0abe16bcb4c7101a
 +
 +#[derive(Clone, Deserialize)]
 +pub struct Target {
++    target: Option<String>,
++
 +    uu_device_id: String,
 +
 +    ssh_host: String,
@@ -1294,6 +1388,27 @@ index 0000000000000000000000000000000000000000..f63bf9eae385db9a0abe16bcb4c7101a
 +}
 +
 +impl Target {
++    /// Named destinations arrive on an inherited anonymous descriptor rather
++    /// than a temporary configuration file or JSON process argument.
++    pub fn read_fd(fd: i32) -> Result<Self, String> {
++        use std::io::Read;
++        use std::os::fd::FromRawFd;
++        if fd < 3 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
++            return Err("Invalid inherited route descriptor".into());
++        }
++        let file = unsafe { std::fs::File::from_raw_fd(fd) };
++        let mut bytes = Vec::new();
++        file.take(65537)
++            .read_to_end(&mut bytes)
++            .map_err(|_| "Cannot read inherited route")?;
++        if bytes.len() > 65536 {
++            return Err("Inherited route exceeds limit".into());
++        }
++        let target: Self = serde_json::from_slice(&bytes).map_err(|_| "Invalid inherited route")?;
++        target.validate()?;
++        Ok(target)
++    }
++
 +    pub fn read(path: &Path, device: &str) -> Result<Self, String> {
 +        let bytes =
 +            std::fs::read(path).map_err(|_| "无法读取 SSH 配置 / Cannot read SSH configuration")?;
@@ -1513,7 +1628,7 @@ index 0000000000000000000000000000000000000000..f63bf9eae385db9a0abe16bcb4c7101a
 +        if self.sent && self.marker && exit == Some(0) {
 +            if let Some((hostname, user)) = &self.identity {
 +                return Ok(Some(
-+                    json!({"ok":true,"via_uu_device":self.target.uu_device_id,
++                    json!({"ok":true,"target":self.target.target,"route":"uu-terminal-ssh","kind":"ssh-identity","via_uu_device":self.target.uu_device_id,
 +                    "ssh_target":self.target.address(),"hostname":hostname,"user":user,
 +                    "system":"Linux","ssh_exit_code":0}),
 +                ));
@@ -1530,6 +1645,7 @@ index 0000000000000000000000000000000000000000..f63bf9eae385db9a0abe16bcb4c7101a
 +    /// Synthetic destination only; these parser tests never execute SSH or UU.
 +    fn target() -> Target {
 +        Target {
++            target: None,
 +            uu_device_id: "a".repeat(16),
 +            ssh_host: "example.invalid".into(),
 +            ssh_user: "test".into(),
@@ -1675,10 +1791,10 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..9ea9b3570eec4e47f672fd163ea215a5
  }
  
 diff --git a/src/viewer/tools/terminal_ipc.rs b/src/viewer/tools/terminal_ipc.rs
-index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af930994ac04475 100644
+index addf567fdd4aa99a4992025e14d3016222a0be34..5a8a264b1c2368ab1546b363939b21dba95c4c9c 100644
 --- a/src/viewer/tools/terminal_ipc.rs
 +++ b/src/viewer/tools/terminal_ipc.rs
-@@ -1,59 +1,348 @@
+@@ -1,59 +1,411 @@
 -//! Local TTY clients share the list process's Terminal; no cloud credentials cross IPC.
 -use super::{terminal::{Terminal,Event},cli};
 -use std::{path::{Path,PathBuf},sync::Arc};
@@ -1692,6 +1808,15 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af93099
 -    if n>MAX{return Err("Local terminal frame limit".into())}
 -    let mut b=vec![0;n];r.read_exact(&mut b).await.map_err(|_|"Local terminal closed")?;
 -    serde_json::from_slice(&b).map_err(|_|"Invalid local terminal frame".into())
+-}
+-async fn write(w:&mut (impl AsyncWrite+Unpin),m:&Message)->Result<(),String>{
+-    let b=serde_json::to_vec(m).map_err(|_|"Invalid local terminal frame")?;
+-    if b.len()>MAX{return Err("Local terminal frame limit".into())}
+-    w.write_u32(b.len() as u32).await.map_err(|_|"Local terminal closed")?;
+-    w.write_all(&b).await.map_err(|_|"Local terminal closed".into())
+-}
+-pub struct Server {dir:PathBuf,pub path:PathBuf,listener:UnixListener}
+-impl Drop for Server {fn drop(&mut self){let _=std::fs::remove_file(&self.path);let _=std::fs::remove_dir(&self.dir);}}
 +//! Local TTY clients share one terminal transport; no cloud credentials cross IPC.
 +use super::{
 +    cli, lifecycle, ssh,
@@ -1756,6 +1881,17 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af93099
 +
 +    Killed(Vec<u32>),
 +
++    /// Stop the shared connection only when no local clients remain.
++    Disconnect,
++
++    Disconnected {
++        cleanup_confirmed: bool,
++
++        pending_sessions: Vec<u32>,
++
++        ownership_unconfirmed: bool,
++    },
++
 +    /// Remote cleanup or detach completed, rather than just local TTY closure.
 +    Closed,
 +
@@ -1785,12 +1921,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af93099
 +    w.write_all(&b)
 +        .await
 +        .map_err(|_| "Local terminal closed".into())
- }
--async fn write(w:&mut (impl AsyncWrite+Unpin),m:&Message)->Result<(),String>{
--    let b=serde_json::to_vec(m).map_err(|_|"Invalid local terminal frame")?;
--    if b.len()>MAX{return Err("Local terminal frame limit".into())}
--    w.write_u32(b.len() as u32).await.map_err(|_|"Local terminal closed")?;
--    w.write_all(&b).await.map_err(|_|"Local terminal closed".into())
++}
 +
 +pub struct Server {
 +    dir: PathBuf,
@@ -1798,9 +1929,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af93099
 +    pub path: PathBuf,
 +
 +    listener: UnixListener,
- }
--pub struct Server {dir:PathBuf,pub path:PathBuf,listener:UnixListener}
--impl Drop for Server {fn drop(&mut self){let _=std::fs::remove_file(&self.path);let _=std::fs::remove_dir(&self.dir);}}
++}
 +
 +impl Drop for Server {
 +    fn drop(&mut self) {
@@ -1879,6 +2008,16 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af93099
 -            },
 -            _=clients.join_next(),if !clients.is_empty()=>{},
 -        }}
+-    }
+-}
+-type Sessions=Arc<std::sync::Mutex<std::collections::HashSet<u32>>>;
+-struct Active {id:u32,sessions:Sessions}
+-impl Drop for Active {fn drop(&mut self){self.sessions.lock().unwrap().remove(&self.id);}}
+-async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Terminal>,opening:Arc<Mutex<()>>,active:Sessions,mut output:broadcast::Receiver<Event>)->Result<(),String>{
+-    let first=tokio::time::timeout(super::TIMEOUT,read(&mut socket)).await.map_err(|_|"Local terminal open timeout")??;
+-    let Message::Open{session,cols,rows}=first else{return Err("Expected local terminal open".into())};
+-    let id={let _guard=opening.lock().await;
+-        if session.is_some_and(|id|active.lock().unwrap().contains(&id)){return Err("Terminal session already attached locally".into())}
 +
 +    pub async fn run(self, t: Arc<Terminal>, events: broadcast::Sender<Event>) {
 +        let opening = Arc::new(Mutex::new(()));
@@ -1917,13 +2056,43 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af93099
 +        let opening = Arc::new(Mutex::new(()));
 +        let active = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
 +        let mut clients = JoinSet::new();
++        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++        let (stop, mut stopping) = mpsc::channel::<UnixStream>(4);
 +        let mut idle = tokio::time::Instant::now() + idle_timeout;
 +        loop {
 +            tokio::select! {
 +                accepted=self.listener.accept(),if clients.len()<32=>{
-+                    let (socket,_)=accepted.map_err(|_|"Shared terminal listener failed")?;
++                    let (mut socket,_)=accepted.map_err(|_|"Shared terminal listener failed")?;
 +                    let(t,opening,active,output,registry)=(t.clone(),opening.clone(),active.clone(),events.subscribe(),registry.clone());
-+                    clients.spawn(async move{let _=serve(socket,t,opening,active,output,Some(registry)).await;});
++                    live.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
++                    let presence=ClientPresence(live.clone());
++                    let stop=stop.clone();
++                    clients.spawn(async move{
++                        let first=tokio::time::timeout(super::TIMEOUT,read(&mut socket)).await;
++                        match first {
++                            Ok(Ok(Message::Disconnect))=>{drop(presence);let _=stop.send(socket).await;},
++                            Ok(Ok(first))=>{let _presence=presence;let _=serve_first(socket,first,t,opening,active,output,Some(registry)).await;},
++                            _=>{},
++                        }
++                    });
++                },
++                Some(mut socket)=stopping.recv()=>{
++                    if live.load(std::sync::atomic::Ordering::SeqCst)!=0 {
++                        let _=write(&mut socket,&Message::Failure("仍有本地客户端正在使用连接；请先关闭对应终端或会话 / Local clients are still using this connection; close their terminals or sessions first".into())).await;
++                        continue;
++                    }
++                    let cleanups=registry.entries();
++                    let results=futures_util::future::join_all(cleanups.iter().map(|cleanup|tokio::time::timeout(std::time::Duration::from_secs(5),cleanup.finish()))).await;
++                    let mut pending_sessions=Vec::new();
++                    let mut ownership_unconfirmed=false;
++                    for (cleanup,result) in cleanups.iter().zip(results) {
++                        if !matches!(result,Ok(Ok(()))) {
++                            if let Some(id)=cleanup.owned(){pending_sessions.push(id);}else{ownership_unconfirmed=true;}
++                        }
++                    }
++                    let response=Message::Disconnected{cleanup_confirmed:pending_sessions.is_empty()&&!ownership_unconfirmed,pending_sessions,ownership_unconfirmed};
++                    let _=write(&mut socket,&response).await;
++                    return Ok(());
 +                },
 +                _=clients.join_next(),if !clients.is_empty()=>{
 +                    if clients.is_empty(){idle=tokio::time::Instant::now()+idle_timeout;}
@@ -1931,6 +2100,16 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af93099
 +                _=tokio::time::sleep_until(idle),if clients.is_empty()=>return Ok(()),
 +            }
 +        }
++    }
++}
++
++/// Includes clients that have connected but have not finished Open or cleanup.
++/// The disconnect RPC releases its own reservation before asking to stop.
++struct ClientPresence(Arc<std::sync::atomic::AtomicUsize>);
++
++impl Drop for ClientPresence {
++    fn drop(&mut self) {
++        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
 +    }
 +}
 +
@@ -1945,28 +2124,32 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af93099
 +impl Drop for Active {
 +    fn drop(&mut self) {
 +        self.sessions.lock().unwrap().remove(&self.id);
-     }
- }
--type Sessions=Arc<std::sync::Mutex<std::collections::HashSet<u32>>>;
--struct Active {id:u32,sessions:Sessions}
--impl Drop for Active {fn drop(&mut self){self.sessions.lock().unwrap().remove(&self.id);}}
--async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Terminal>,opening:Arc<Mutex<()>>,active:Sessions,mut output:broadcast::Receiver<Event>)->Result<(),String>{
--    let first=tokio::time::timeout(super::TIMEOUT,read(&mut socket)).await.map_err(|_|"Local terminal open timeout")??;
--    let Message::Open{session,cols,rows}=first else{return Err("Expected local terminal open".into())};
--    let id={let _guard=opening.lock().await;
--        if session.is_some_and(|id|active.lock().unwrap().contains(&id)){return Err("Terminal session already attached locally".into())}
++    }
++}
 +
 +async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 +    mut socket: S,
 +    t: Arc<Terminal>,
 +    opening: Arc<Mutex<()>>,
 +    active: Sessions,
-+    mut output: broadcast::Receiver<Event>,
++    output: broadcast::Receiver<Event>,
 +    registry: Option<lifecycle::Registry>,
 +) -> Result<(), String> {
 +    let first = tokio::time::timeout(super::TIMEOUT, read(&mut socket))
 +        .await
 +        .map_err(|_| "Local terminal open timeout")??;
++    serve_first(socket, first, t, opening, active, output, registry).await
++}
++
++async fn serve_first<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
++    mut socket: S,
++    first: Message,
++    t: Arc<Terminal>,
++    opening: Arc<Mutex<()>>,
++    active: Sessions,
++    mut output: broadcast::Receiver<Event>,
++    registry: Option<lifecycle::Registry>,
++) -> Result<(), String> {
 +    match first {
 +        Message::Ping => return write(&mut socket, &Message::Pong(1)).await,
 +        Message::List => {
@@ -2073,7 +2256,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af93099
          let _reader=super::Abort(tokio::spawn(async move{loop{
              let message=read(&mut r).await;let failed=message.is_err();
              if tx.send(message).await.is_err() || failed{break}
-@@ -71,82 +360,789 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
+@@ -71,82 +423,923 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
              },
          }}Ok(())
      }.await;
@@ -2102,6 +2285,21 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af93099
  impl cli::TerminalInput for Input {
 -    async fn write(&self,_:u32,b:&[u8])->Result<(),String>{write(&mut *self.0.lock().await,&Message::Input(b.to_vec())).await}
 -    async fn resize(&self,_:u32,c:u16,r:u16)->Result<(),String>{write(&mut *self.0.lock().await,&Message::Resize(c,r)).await}
+-}
+-pub async fn client(path:&Path,session:Option<u32>)->Result<(),String>{
+-    let mut socket=UnixStream::connect(path).await.map_err(|_|"Terminal list is no longer available")?;
+-    let(c,r)=cli::size();write(&mut socket,&Message::Open{session,cols:c,rows:r}).await?;
+-    let Message::Ready(id)=read(&mut socket).await? else{return Err("Local terminal open failed".into())};
+-    let(mut r,w)=socket.into_split();let input=Input(Mutex::new(w));let(tx,rx)=mpsc::channel(256);
+-    let worker=tokio::spawn(async move{loop{
+-        let event=match read(&mut r).await{Ok(Message::Output(data))=>Event::Output{session:id,data},Ok(Message::Exit(code))=>Event::Exit{session:id,code},_=>break};
+-        if tx.send(event).await.is_err(){break}
+-    }});
+-    let result=cli::terminal_loop(&input,rx,id).await;
+-    worker.abort();let _=worker.await;let _=write(&mut *input.0.lock().await,&Message::Close).await;result
+-}
+-
+-#[cfg(test)] mod tests {
 +    async fn write(&self, _: u32, b: &[u8]) -> Result<(), String> {
 +        write(&mut *self.0.lock().await, &Message::Input(b.to_vec())).await
 +    }
@@ -2138,18 +2336,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af93099
 +
 +pub async fn client(path: &Path, session: Option<u32>) -> Result<(), String> {
 +    client_inner(path, session, None).await.map(|_| ())
- }
--pub async fn client(path:&Path,session:Option<u32>)->Result<(),String>{
--    let mut socket=UnixStream::connect(path).await.map_err(|_|"Terminal list is no longer available")?;
--    let(c,r)=cli::size();write(&mut socket,&Message::Open{session,cols:c,rows:r}).await?;
--    let Message::Ready(id)=read(&mut socket).await? else{return Err("Local terminal open failed".into())};
--    let(mut r,w)=socket.into_split();let input=Input(Mutex::new(w));let(tx,rx)=mpsc::channel(256);
--    let worker=tokio::spawn(async move{loop{
--        let event=match read(&mut r).await{Ok(Message::Output(data))=>Event::Output{session:id,data},Ok(Message::Exit(code))=>Event::Exit{session:id,code},_=>break};
--        if tx.send(event).await.is_err(){break}
--    }});
--    let result=cli::terminal_loop(&input,rx,id).await;
--    worker.abort();let _=worker.await;let _=write(&mut *input.0.lock().await,&Message::Close).await;result
++}
 +
 +/// Check output is printed only after the broker confirms owned-session cleanup.
 +/// Interactive SSH uses the same socket and TTY loop as a Windows attachment.
@@ -2164,6 +2351,23 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af93099
 +        client_inner(path, None, Some(ssh::Session::new(target, check))).await
 +    }
 +    .await;
++    report_ssh(result, check)
++}
++
++/// Reject an invalid inherited route before Open, so it allocates no terminal.
++pub async fn route_client(path: &Path, fd: i32, check: bool) -> Result<(), String> {
++    let result = async {
++        let target = ssh::Target::read_fd(fd)?;
++        client_inner(path, None, Some(ssh::Session::new(target, check))).await
++    }
++    .await;
++    report_ssh(result, check)
++}
++
++fn report_ssh(
++    result: Result<Option<serde_json::Value>, String>,
++    check: bool,
++) -> Result<(), String> {
 +    if check {
 +        let report = match &result {
 +            Ok(Some(report)) => report.clone(),
@@ -2267,9 +2471,8 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af93099
 +            None => "Terminal detach was not acknowledged".into(),
 +        }),
 +    }
- }
- 
--#[cfg(test)] mod tests {
++}
++
 +#[cfg(test)]
 +mod tests {
      use super::*;
@@ -2381,8 +2584,15 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af93099
 +            let _relay = super::super::Abort(tokio::spawn(async move {
 +                while let Some(e) = events.recv().await {
 +                    let _ = sender.send(e);
-+                }
-+            }));
+                 }
+             }));
+-            let opening=Arc::new(Mutex::new(()));let active:Sessions=Default::default();let mut clients=Vec::new();let mut tasks=Vec::new();
+-            for _ in 0..2{
+-                let(mut client,server)=tokio::io::duplex(4096);
+-                let(t,opening,active,events)=(t.clone(),opening.clone(),active.clone(),output.subscribe());
+-                tasks.push(tokio::spawn(serve(server,t,opening,active,events)));
+-                write(&mut client,&Message::Open{session:None,cols:80,rows:24}).await.unwrap();
+-                let Message::Ready(id)=read(&mut client).await.unwrap()else{panic!()};clients.push((client,id));
 +            let (closed, mut closes) = mpsc::channel(8);
 +            let _host = super::super::Abort(tokio::spawn(async move {
 +                let mut next = 40;
@@ -2402,15 +2612,8 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af93099
 +                        _ => panic!("Unexpected remote request"),
 +                    };
 +                    input.send((BINARY, reply)).await.unwrap();
-                 }
-             }));
--            let opening=Arc::new(Mutex::new(()));let active:Sessions=Default::default();let mut clients=Vec::new();let mut tasks=Vec::new();
--            for _ in 0..2{
--                let(mut client,server)=tokio::io::duplex(4096);
--                let(t,opening,active,events)=(t.clone(),opening.clone(),active.clone(),output.subscribe());
--                tasks.push(tokio::spawn(serve(server,t,opening,active,events)));
--                write(&mut client,&Message::Open{session:None,cols:80,rows:24}).await.unwrap();
--                let Message::Ready(id)=read(&mut client).await.unwrap()else{panic!()};clients.push((client,id));
++                }
++            }));
 +            let opening = Arc::new(Mutex::new(()));
 +            let active: Sessions = Default::default();
 +            let mut clients = Vec::new();
@@ -2839,6 +3042,123 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af93099
 +        }
 +    }
 +
++    /// Disconnect refuses a live attachment without affecting input/output.
++    /// Once detached, it stops the broker and preserves the preexisting shell.
++    #[tokio::test]
++    async fn explicit_disconnect_requires_idle_and_preserves_existing_sessions() {
++        tokio::time::timeout(std::time::Duration::from_secs(3), async {
++            let directory = SocketDirectory::new();
++            let path = directory.0.join("tty");
++            let server = Server::at(&path).unwrap();
++            let fixture = ScopedFixture::new(false);
++            let task = tokio::spawn(server.run_headless(
++                fixture.terminal.clone(),
++                fixture.output.clone(),
++                fixture.registry.clone(),
++            ));
++            let mut client = UnixStream::connect(&path).await.unwrap();
++            write(
++                &mut client,
++                &Message::Open {
++                    session: Some(7),
++                    cols: 80,
++                    rows: 24,
++                },
++            )
++            .await
++            .unwrap();
++            assert!(matches!(
++                read(&mut client).await,
++                Ok(Message::ReadyScoped {
++                    session: 7,
++                    owned: None
++                })
++            ));
++
++            let mut stop = UnixStream::connect(&path).await.unwrap();
++            write(&mut stop, &Message::Disconnect).await.unwrap();
++            assert!(matches!(read(&mut stop).await, Ok(Message::Failure(_))));
++            write(&mut client, &Message::Input(b"still-active".to_vec()))
++                .await
++                .unwrap();
++            assert!(
++                matches!(read(&mut client).await,Ok(Message::Output(data))if data==b"still-active")
++            );
++            write(&mut client, &Message::Close).await.unwrap();
++            assert!(matches!(read(&mut client).await, Ok(Message::Closed)));
++            drop(client);
++
++            loop {
++                let mut stop = UnixStream::connect(&path).await.unwrap();
++                write(&mut stop, &Message::Disconnect).await.unwrap();
++                match read(&mut stop).await.unwrap() {
++                    Message::Disconnected {
++                        cleanup_confirmed: true,
++                        pending_sessions,
++                        ownership_unconfirmed: false,
++                    } => {
++                        assert!(pending_sessions.is_empty());
++                        break;
++                    }
++                    Message::Failure(_) => tokio::task::yield_now().await,
++                    _ => panic!("invalid disconnect response"),
++                }
++            }
++            task.await.unwrap().unwrap();
++            assert!(!path.exists());
++            assert_eq!(
++                *fixture.remote.lock().unwrap(),
++                std::collections::BTreeSet::from([7])
++            );
++        })
++        .await
++        .unwrap();
++    }
++
++    /// A half-written first frame is an active client too. Stopping the broker
++    /// must not race an Open that has not yet registered terminal ownership.
++    #[tokio::test]
++    async fn disconnect_refuses_a_pending_client_handshake() {
++        tokio::time::timeout(std::time::Duration::from_secs(3), async {
++            let directory = SocketDirectory::new();
++            let path = directory.0.join("tty");
++            let server = Server::at(&path).unwrap();
++            let fixture = ScopedFixture::new(false);
++            let task = tokio::spawn(server.run_headless(
++                fixture.terminal.clone(),
++                fixture.output.clone(),
++                fixture.registry.clone(),
++            ));
++            let mut pending = UnixStream::connect(&path).await.unwrap();
++            pending.write_all(&100_u32.to_be_bytes()).await.unwrap();
++            let mut stop = UnixStream::connect(&path).await.unwrap();
++            write(&mut stop, &Message::Disconnect).await.unwrap();
++            assert!(matches!(read(&mut stop).await, Ok(Message::Failure(_))));
++            drop(pending);
++            loop {
++                let mut stop = UnixStream::connect(&path).await.unwrap();
++                write(&mut stop, &Message::Disconnect).await.unwrap();
++                if matches!(
++                    read(&mut stop).await,
++                    Ok(Message::Disconnected {
++                        cleanup_confirmed: true,
++                        ..
++                    })
++                ) {
++                    break;
++                }
++                tokio::task::yield_now().await;
++            }
++            task.await.unwrap().unwrap();
++            assert_eq!(
++                *fixture.remote.lock().unwrap(),
++                std::collections::BTreeSet::from([7])
++            );
++        })
++        .await
++        .unwrap();
++    }
++
 +    /// An active attachment keeps the broker alive. Removing the last client
 +    /// starts the idle deadline and releases its socket without ending old work.
 +    #[tokio::test]
@@ -3215,7 +3535,7 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..e46c7fdc9d6aea0fd8ee198b8f76afda
 +    assert!(out.recv().await.is_none(),"the local detach key must not be sent as STDIN");
 +}
 diff --git a/src/viewer_main.rs b/src/viewer_main.rs
-index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..bf47b49f2c5b4ce04c807720799f8809ecb8ca46 100644
+index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..0ef61d545f852dbdca4b3a227406dfda19e99d30 100644
 --- a/src/viewer_main.rs
 +++ b/src/viewer_main.rs
 @@ -15,7 +15,7 @@ use viewer::clipboard;
@@ -3234,7 +3554,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..bf47b49f2c5b4ce04c807720799f8809
 -    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"terminal"|"terminal-local")){log::LevelFilter::Off}else{log::LevelFilter::Info};
 -    env_logger::Builder::new().filter_level(log::LevelFilter::Off).filter_module("uuremote_viewer",level).init();
 -    match run(&args).await {Ok(())=>{},Err(error)=>{eprintln!("{error}");std::process::exit(2)}}
-+    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"terminal"|"terminal-local"|"terminal-ssh-local"|"terminal-list"|"terminal-kill"|"terminal-server")){log::LevelFilter::Off}else{log::LevelFilter::Info};
++    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"terminal"|"terminal-local"|"terminal-ssh-local"|"terminal-route-local"|"device-list-json"|"terminal-list"|"terminal-kill"|"terminal-server")){log::LevelFilter::Off}else{log::LevelFilter::Info};
 +    let mut logger=env_logger::Builder::new();
 +    logger.filter_level(log::LevelFilter::Off).filter_module("uuremote_viewer",level);
 +    // Opt-in terminal diagnostics use an explicit module allowlist. Never enable
@@ -3254,7 +3574,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..bf47b49f2c5b4ce04c807720799f8809
 +        }
 +    }
 +    match run(&args).await {Ok(())=>{},Err(error)=>{use std::io::Write;let _=writeln!(std::io::stderr(),"{error}");std::process::exit(2)}}
- }
++}
 +
 +/// Keep existing terminal commands compatible while routing all normal use
 +/// through one per-device broker. Direct cloud connections require an explicit
@@ -3276,15 +3596,34 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..bf47b49f2c5b4ce04c807720799f8809
 +    let mut command=std::process::Command::new(launcher);
 +    command.arg("terminal").args(["--device",&args[1]]).args(options);
 +    Some(command)
-+}
+ }
 +
  async fn run(args:&[String])->Result<(),String> {
      match args.first().map(String::as_str) {
          None|Some("--help"|"help")=>{println!("{HELP}");Ok(())},
-@@ -63,11 +103,14 @@ async fn run(args:&[String])->Result<(),String> {
+@@ -39,6 +79,14 @@ async fn run(args:&[String])->Result<(),String> {
+         }
+         #[cfg(uu_gtk)]
+         Some("ui") if args.len()==1=> viewer::ui::run(credentials).await,
++        Some("device-list-json") if args.len()==1=> {
++            let api=api()?;
++            let data=tokio::time::timeout(Duration::from_secs(15),api.device_list()).await
++                .map_err(|_|"UU 设备查询超时 / UU device query timed out")?
++                .map_err(|_|"UU 设备查询失败，请检查登录状态 / UU device query failed; check sign-in")?;
++            println!("{}",serde_json::json!(viewer::devices::rows(&data)?));
++            Ok(())
++        }
+         Some("devices-shape") if args.len()==2=> {
+             let method=match args[1].as_str(){"GET"=>reqwest::Method::GET,"POST"=>reqwest::Method::POST,_=>return Err("Device list method must be GET or POST".into())};
+             println!("{}",api()?.devices_shape(method).await.map_err(|e|e.to_string())?);
+@@ -63,11 +111,18 @@ async fn run(args:&[String])->Result<(),String> {
          }
          Some("power")=>power_command(args).await,
          Some("type")=>type_command(args).await,
++        Some("terminal-route-local") if args.len()==3 || args.len()==4 && args[3]=="--check"=>{
++            let fd=args[2].parse::<i32>().map_err(|_|"Invalid route descriptor")?;
++            viewer::tools::terminal_ipc::route_client(std::path::Path::new(&args[1]),fd,args.len()==4).await
++        },
 +        Some("terminal-ssh-local") if args.len()==4 || args.len()==5 && args[4]=="--check"=>{
 +            viewer::tools::terminal_ipc::ssh_client(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),&args[3],args.len()==5).await
 +        },
@@ -3297,7 +3636,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..bf47b49f2c5b4ce04c807720799f8809
          Some("assist") if args.len()==2=> {
              let code=viewer::assist::read_code(std::io::stdin().lock())?;
              desktop_command(&["connect".into(),args[1].clone(),"false".into(),"-".into(),"echo".into(),"legacy".into()],Some(code)).await.map_err(|e|crate::tr!("协助连接失败：{e}","Assistance connection failed: {e}"))
-@@ -218,7 +261,7 @@ mod cli_tests {
+@@ -218,7 +273,7 @@ mod cli_tests {
      use super::*;
      #[tokio::test]
      async fn invalid_commands_never_fall_through_to_login_or_host_service() {
@@ -3306,9 +3645,22 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..bf47b49f2c5b4ce04c807720799f8809
              assert!(run(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).await.is_err());
          }
      }
-@@ -257,8 +300,24 @@ mod cli_tests {
+@@ -256,9 +311,33 @@ mod cli_tests {
+     }
  }
  
++/// Keep both inherited locks until the broker has finished remote cleanup.
++fn inherited_connection_lock(fd:i32)->Result<std::fs::File,String>{
++    use std::os::{fd::FromRawFd,unix::fs::MetadataExt};
++    if unsafe{libc::fcntl(fd,libc::F_GETFD)}<0{return Err("Shared connection lock was not inherited".into())}
++    let file=unsafe{std::fs::File::from_raw_fd(fd)};
++    let metadata=file.metadata().map_err(|_|"Cannot inspect shared connection lock")?;
++    if !metadata.is_file() || metadata.uid()!=unsafe{libc::geteuid()} || metadata.mode()&0o077!=0 || unsafe{libc::flock(fd,libc::LOCK_EX|libc::LOCK_NB)}!=0 {
++        return Err("Shared connection lock is not private or owned".into())
++    }
++    Ok(file)
++}
++
  async fn tool_command(args:&[String])->Result<(),String>{
 -    let capture=match args[0].as_str(){"terminal" if args.len()==2 || args.len()==3=>8,"terminal-ui" if args.len()==3=>8,"files" if (args.len()==4 && args[2]=="ls") || (args.len()==5 && ["get","put"].contains(&args[2].as_str()))=>5,"portmap" if args.len()==5=>9,"files-ui" if args.len()==3=>5,"portmap-ui" if args.len()==3=>9,_=>return Err(HELP.into())};
 +    let capture=match args[0].as_str(){"terminal" if args.len()==2 || args.len()==3=>8,"terminal-list" if args.len()==2=>8,"terminal-kill" if args.len()>=3=>8,"terminal-server" if args.len()==3=>8,"terminal-ui" if args.len()==3=>8,"files" if (args.len()==4 && args[2]=="ls") || (args.len()==5 && ["get","put"].contains(&args[2].as_str()))=>5,"portmap" if args.len()==5=>9,"files-ui" if args.len()==3=>5,"portmap-ui" if args.len()==3=>9,_=>return Err(HELP.into())};
@@ -3317,22 +3669,18 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..bf47b49f2c5b4ce04c807720799f8809
 +        args[2..].iter().map(|value|value.parse::<u32>().ok().filter(|id|*id!=0).ok_or("Invalid terminal session id"))
 +            .collect::<Result<Vec<_>,_>>()?
 +    } else {Vec::new()};
-+    let _broker_lock=if args[0]=="terminal-server" {
-+        use std::os::{fd::FromRawFd,unix::fs::MetadataExt};
++    let _broker_locks=if args[0]=="terminal-server" {
 +        if !std::path::Path::new(&args[2]).is_absolute(){return Err("Invalid shared terminal socket path".into())}
-+        let fd=std::env::var("UU_TERMINAL_LOCK_FD").ok().and_then(|value|value.parse::<i32>().ok()).filter(|fd|*fd>=3).ok_or("Start the shared terminal with scripts/terminal.py")?;
-+        if unsafe{libc::fcntl(fd,libc::F_GETFD)}<0{return Err("Shared terminal lock was not inherited".into())}
-+        let file=unsafe{std::fs::File::from_raw_fd(fd)};
-+        let metadata=file.metadata().map_err(|_|"Cannot inspect shared terminal lock")?;
-+        if !metadata.is_file() || metadata.uid()!=unsafe{libc::geteuid()} || metadata.mode()&0o077!=0 || unsafe{libc::flock(fd,libc::LOCK_EX|libc::LOCK_NB)}!=0 {
-+            return Err("Shared terminal lock is not private or owned".into())
-+        }
-+        Some(file)
++        let descriptor=|name:&str|std::env::var(name).ok().and_then(|value|value.parse::<i32>().ok()).filter(|fd|*fd>=3).ok_or("Start the shared connection with uu connect");
++        let terminal_fd=descriptor("UU_TERMINAL_LOCK_FD")?;
++        let connection_fd=descriptor("UU_CONNECTION_LOCK_FD")?;
++        if terminal_fd==connection_fd{return Err("Shared connection locks must be distinct".into())}
++        Some((inherited_connection_lock(terminal_fd)?,inherited_connection_lock(connection_fd)?))
 +    } else {None};
      #[cfg(not(uu_gtk))] if args[0].ends_with("-ui"){return Err("Tool windows require the GTK build".into())}
      let ports=if args[0]=="portmap"{Some((args[2].parse::<u16>().map_err(|_|"Invalid local port")?,args[4].parse::<u16>().map_err(|_|"Invalid target port")?))}else{None};
      if ports.is_some_and(|(_,port)|port==0) || (args[0]=="portmap" && args[3].trim().is_empty()){return Err("Invalid forwarding target".into())}
-@@ -270,23 +329,87 @@ async fn tool_command(args:&[String])->Result<(),String>{
+@@ -270,23 +349,87 @@ async fn tool_command(args:&[String])->Result<(),String>{
      // Match the existing UI connection framing (9bb42d5); the host tolerates this prefix.
      let options=Options{timeout:Duration::from_secs(12),legacy_prefix:true,ready_policy:ReadyPolicy::EchoOnly,clipboard:clipboard::Bridge::new(false)};
      let mut session=Session::open(&room,&shape,&creds.device_id,&creds.client_id,options,Default::default()).await?;

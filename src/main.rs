@@ -1,178 +1,240 @@
-//! Local control only: credentials remain in the login helper and UU backend.
+//! User commands select a destination; route and UU lifecycle stay underneath.
 mod broker;
+mod catalog;
+mod cli;
+mod config;
+mod process;
 
+use cli::{Action, Options};
+use config::{Config, Connection};
 use serde_json::{json, Value};
-use std::{os::unix::process::CommandExt, path::Path, process::Command, time::Duration};
+use std::{
+    io::Write,
+    os::{
+        fd::AsRawFd,
+        unix::{net::UnixStream, process::CommandExt},
+    },
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 
-const HELP: &str = "uu-headless [ssh [--check] | terminal [--session ID] | list | kill ID...] [--device DEVICE]\n\n\
-    ssh       通过 Windows SSH 到 Linux / SSH to Linux through Windows (default)\n\
-    terminal  Windows PowerShell 终端 / Windows PowerShell terminal\n\
-    list      列出现有会话 / List existing sessions\n\
-    kill      结束指定会话 / End selected sessions\n\
-    --check   检查 SSH 并输出 JSON / Check SSH and print JSON\n\
-    Ctrl+]    断开并等待会话清理 / Disconnect and wait for session cleanup";
-
-#[derive(Debug, PartialEq)]
-enum Mode {
-    Ssh(bool),
-
-    Terminal(Option<u32>),
-
-    List,
-
-    Kill(Vec<u32>),
-}
-
-struct Options {
-    mode: Mode,
-
-    device: Option<String>,
-}
-
-/// Parse before reading configuration or starting a connection. Legacy terminal
-/// flags remain accepted so existing Ghostty commands can become thin wrappers.
-fn options(args: &[String]) -> Result<Options, String> {
-    let mut words = Vec::new();
-    let mut device = None;
-    let mut index = 0;
-    while index < args.len() {
-        if args[index] == "--device" {
-            index += 1;
-            if device.is_some() || index == args.len() {
-                return Err(HELP.into());
+/// Resolve old SSH scripts through the same named route model. An explicit
+/// --device still overrides their gateway without permitting a direct local SSH.
+fn connection(config: &Config, options: &Options) -> Result<Connection, String> {
+    let mut route = if matches!(options.action, Action::LegacySsh(_)) {
+        match config.resolve(None) {
+            Ok(route) if route.ssh.is_some() => route,
+            _ => config.resolve(Some("linux"))?,
+        }
+    } else if let Some(device) = &options.legacy_device {
+        Config::default().resolve(Some(device))?
+    } else {
+        config.resolve(options.target.as_deref())?
+    };
+    if matches!(options.action, Action::LegacySsh(_)) {
+        if route.ssh.is_none() {
+            return Err("旧 SSH 入口需要跳板目标配置 / Legacy SSH entry requires a configured gateway destination".into());
+        }
+        if let Some(device) = &options.legacy_device {
+            if !config::valid_device(device) {
+                return Err("UU 设备 ID 无效 / Invalid UU device ID".into());
             }
-            device = Some(args[index].clone());
-        } else {
-            words.push(args[index].as_str());
+            route.device = device.clone();
         }
-        index += 1;
     }
-    let mode = match words.as_slice() {
-        [] | ["ssh"] => Mode::Ssh(false),
-        ["--check"] | ["ssh", "--check"] => Mode::Ssh(true),
-        ["terminal"] => Mode::Terminal(None),
-        ["terminal", "--session", id] => Mode::Terminal(Some(session_id(id)?)),
-        ["list"] | ["terminal", "--list"] => Mode::List,
-        ["kill", ids @ ..] | ["terminal", "--kill", ids @ ..]
-            if !ids.is_empty() && ids.len() <= 128 =>
-        {
-            Mode::Kill(
-                ids.iter()
-                    .map(|id| session_id(id))
-                    .collect::<Result<_, _>>()?,
-            )
-        }
-        _ => return Err(HELP.into()),
-    };
-    Ok(Options { mode, device })
-}
-
-fn session_id(value: &str) -> Result<u32, String> {
-    value
-        .parse::<u32>()
-        .ok()
-        .filter(|id| *id != 0)
-        .ok_or_else(|| "会话 ID 无效 / Invalid terminal session ID".into())
-}
-
-fn configured_device(path: &Path) -> Result<String, String> {
-    let bytes =
-        std::fs::read(path).map_err(|_| "无法读取 config.json / Cannot read config.json")?;
-    if bytes.len() > 65536 {
-        return Err("配置过大 / Configuration is too large".into());
+    if options.legacy_terminal {
+        route.ssh = None;
     }
-    let config: Value =
-        serde_json::from_slice(&bytes).map_err(|_| "config.json 格式无效 / Invalid config.json")?;
-    config["uu_device_id"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| "缺少 uu_device_id / Missing uu_device_id".into())
+    Ok(route)
 }
 
-fn run(root: &Path, options: Options) -> Result<(), String> {
+/// Pass a resolved route through an inherited anonymous socket, rather than
+/// creating another configuration file or exposing its contents in process args.
+fn route_pipe(route: &Value) -> Result<UnixStream, String> {
+    let (reader, mut writer) = UnixStream::pair().map_err(|_| "Cannot prepare connection route")?;
+    let payload = serde_json::to_vec(route).map_err(|_| "Invalid connection route")?;
+    if payload.len() > 2048 {
+        return Err("Connection route exceeds limit".into());
+    }
+    writer
+        .write_all(&payload)
+        .map_err(|_| "Cannot prepare connection route")?;
+    drop(writer);
+    if unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFD, 0) } < 0 {
+        return Err("Cannot inherit connection route".into());
+    }
+    Ok(reader)
+}
+
+fn targets(config: &Config, json: bool) -> Result<(), String> {
+    let rows = config.descriptions()?;
+    if json {
+        println!("{}", json!(rows));
+        return Ok(());
+    }
+    println!("{:<18} {:<20} {:<8} VIA", "TARGET", "ROUTE", "DEFAULT");
+    for row in rows {
+        println!(
+            "{:<18} {:<20} {:<8} {}",
+            catalog::display(&row["target"]),
+            catalog::display(&row["route"]),
+            if row["default"] == true { "yes" } else { "" },
+            catalog::display(&row["via"])
+        );
+    }
+    Ok(())
+}
+
+fn sessions(rows: &[Value], json: bool) {
+    if json {
+        println!("{}", json!(rows));
+        return;
+    }
+    println!("{:<14} {:<12} SHELL", "SESSION ID", "STATE");
+    for row in rows {
+        println!(
+            "{:<14} {:<12} {}",
+            row["session_id"],
+            catalog::display(&row["state"]),
+            catalog::display(&row["shell"])
+        );
+    }
+}
+
+fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> {
     if !cfg!(target_os = "macos") {
-        return Err("目前仅支持 macOS / This launcher currently supports macOS only".into());
+        return Err("控制端目前仅支持 macOS / The controller currently supports macOS only".into());
     }
-    let config = root.join("config.json");
-    let device = match options.device {
-        Some(device) => device,
-        None => configured_device(&config)?,
-    };
-    if device.len() != 16
-        || !device
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-    {
-        return Err("UU 设备 ID 无效 / Invalid UU device ID".into());
+    if options.action == Action::Devices {
+        catalog::print_devices(&catalog::devices(root)?, options.json);
+        return Ok(());
+    }
+    let config =
+        if options.legacy_device.is_some() && !matches!(options.action, Action::LegacySsh(_)) {
+            Config::default()
+        } else {
+            match Config::read(config_path) {
+                Ok(config) => config,
+                Err(_) if options.target.as_deref().is_some_and(config::valid_device) => {
+                    Config::default()
+                }
+                Err(error) => return Err(error),
+            }
+        };
+    if options.action == Action::Targets {
+        return targets(&config, options.json);
+    }
+    let route = connection(&config, &options)?;
+    if options.action == Action::Disconnect {
+        let mut report = broker::disconnect(&route.device)?;
+        report["target"] = json!(route.name);
+        println!("{report}");
+        if report["cleanup_confirmed"] == false {
+            return Err(format!(
+                "会话清理未获确认 / Session cleanup unconfirmed: {}",
+                report["pending_sessions"]
+            ));
+        }
+        return Ok(());
     }
     let executable = root.join("bin/uuremote-viewer");
     if !executable.is_file() {
         return Err("请先构建 / Build first: python3 scripts/build.py".into());
     }
-    let path = broker::ensure(root, &device)?;
+    let socket = broker::ensure(root, &route.device)?;
     let mut command = Command::new(executable);
-    match options.mode {
-        Mode::List => {
-            let reply = broker::request(&path, &json!("List"), Duration::from_secs(40))?;
-            let rows = reply
-                .get("Sessions")
-                .and_then(Value::as_array)
-                .ok_or("会话清单无效 / Invalid session-list reply")?;
-            println!("{}", json!(rows));
+    let mut inherited_route = None;
+    let check = matches!(options.action, Action::Check | Action::LegacySsh(true));
+    match options.action {
+        Action::Sessions => {
+            let reply = broker::request(&socket, &json!("List"), Duration::from_secs(40))?;
+            let rows = reply["Sessions"]
+                .as_array()
+                .ok_or("Invalid session-list reply")?;
+            sessions(rows, options.json || options.legacy_terminal);
             return Ok(());
         }
-        Mode::Kill(ids) => {
-            let reply = broker::request(&path, &json!({"Kill": ids}), Duration::from_secs(40))?;
+        Action::Close(ids) => {
+            let reply = broker::request(&socket, &json!({"Kill":ids}), Duration::from_secs(40))?;
             if reply.get("Killed") != Some(&json!(ids)) {
                 return Err("结束会话未获确认 / Session termination was not acknowledged".into());
             }
             for id in ids {
-                println!("{}", json!({"killed": id}));
+                println!("{}", json!({"killed":id}));
             }
             return Ok(());
         }
-        Mode::Terminal(session) => {
-            command.arg("terminal-local").arg(path);
-            if let Some(id) = session {
-                command.arg(id.to_string());
+        Action::Attach(id) => {
+            command
+                .arg("terminal-local")
+                .arg(&socket)
+                .arg(id.to_string());
+        }
+        Action::Connect | Action::Check | Action::LegacySsh(_) => {
+            if let Some(payload) = route.backend_route() {
+                let reader = route_pipe(&payload)?;
+                command
+                    .arg("terminal-route-local")
+                    .arg(&socket)
+                    .arg(reader.as_raw_fd().to_string());
+                if check {
+                    command.arg("--check");
+                }
+                inherited_route = Some(reader);
+            } else if check {
+                let reply = broker::request(&socket, &json!("List"), Duration::from_secs(40))?;
+                let rows = reply["Sessions"]
+                    .as_array()
+                    .ok_or("Invalid terminal-service reply")?;
+                println!(
+                    "{}",
+                    json!({"ok":true,"target":route.name,"device_id":route.device,
+                    "route":"uu-terminal","kind":"terminal-service","session_count":rows.len()})
+                );
+                return Ok(());
+            } else {
+                command.arg("terminal-local").arg(&socket);
             }
         }
-        Mode::Ssh(check) => {
-            command
-                .arg("terminal-ssh-local")
-                .arg(path)
-                .arg(config)
-                .arg(&device);
-            if check {
-                command.arg("--check");
-            }
+        Action::Devices | Action::Targets | Action::Disconnect => {
+            unreachable!("handled before connection")
         }
     }
-    // Replace the launcher rather than wrapping the terminal in another PTY.
+    // Both the route descriptor and foreground TTY survive exec. The launcher
+    // adds no resident process or extra PTY between the user and the Rust client.
     let _ = command.exec();
-    Err("无法启动 Rust 终端 / Cannot start the Rust terminal".into())
+    drop(inherited_route);
+    Err("无法启动终端客户端 / Cannot start terminal client".into())
 }
 
 fn main() {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.iter().any(|value| value == "--help")
-        || matches!(args.as_slice(), [value] if value == "help")
-    {
-        println!("{HELP}");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|arg| arg == "--help") || args.as_slice() == ["help"] {
+        println!("{}", cli::HELP);
         return;
     }
-    let result = options(&args).and_then(|options| {
-        let check = matches!(options.mode, Mode::Ssh(true));
+    if args.as_slice() == ["--version"] {
+        println!("uu {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    let result = cli::parse(&args).and_then(|options| {
+        let check = matches!(options.action, Action::Check | Action::LegacySsh(true));
         let result = (|| {
-            let executable = std::env::current_exe().map_err(|_| "Cannot locate uu-headless")?;
+            let executable = std::env::current_exe()
+                .and_then(|path| path.canonicalize())
+                .map_err(|_| "Cannot locate uu executable")?;
             let root = executable
                 .parent()
                 .and_then(Path::parent)
-                .ok_or("Cannot locate project directory")?;
-            run(root, options)
+                .ok_or("Cannot locate installation directory")?;
+            let config = options
+                .config
+                .clone()
+                .or_else(|| std::env::var_os("UU_HEADLESS_CONFIG").map(PathBuf::from))
+                .unwrap_or_else(|| root.join("config.json"));
+            run(root, &config, options)
         })();
-        // Successful exec replaces this process. Only setup failures return;
-        // --check must still give automation a JSON result in that case.
         if check {
             if let Err(error) = &result {
                 println!("{}", json!({"ok":false,"error":error}));
@@ -181,38 +243,7 @@ fn main() {
         result
     });
     if let Err(error) = result {
-        eprintln!("UU terminal: {error}");
+        eprintln!("uu: {error}");
         std::process::exit(1);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Invalid management commands fail before a broker or remote shell exists.
-    #[test]
-    fn reject_ambiguous_modes_and_invalid_session_ids() {
-        for args in [
-            vec!["kill"],
-            vec!["kill", "0"],
-            vec!["terminal", "--session", "4294967296"],
-            vec!["terminal", "--check"],
-            vec!["--device"],
-            vec!["--device", "a", "--device", "b"],
-            vec!["ssh", "extra"],
-        ] {
-            assert!(options(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_err());
-        }
-    }
-
-    /// Old Windows flags and the new native spelling select the same operation.
-    #[test]
-    fn legacy_flags_preserve_the_selected_device_and_session() {
-        let args = ["terminal", "--device", "synthetic", "--session", "7"].map(str::to_owned);
-        let parsed = options(&args).unwrap();
-        assert_eq!(parsed.mode, Mode::Terminal(Some(7)));
-        assert_eq!(parsed.device.as_deref(), Some("synthetic"));
-        assert_eq!(options(&["--check".into()]).unwrap().mode, Mode::Ssh(true));
     }
 }

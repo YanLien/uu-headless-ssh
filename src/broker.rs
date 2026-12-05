@@ -1,5 +1,6 @@
 //! One inherited flock per device prevents parallel launchers from evicting the
 //! existing UU signal connection. No PID guessing, global kills, or login files.
+use crate::process::{self, ChildGuard};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,7 +9,7 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
-            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
             net::UnixStream,
             process::CommandExt,
         },
@@ -123,71 +124,50 @@ fn private_lock(path: &Path) -> Result<File, String> {
 }
 
 fn official_connection_active() -> Result<bool, String> {
-    // This official CLI only queries state; it does not open a desktop session.
-    let mut child = Command::new("/Applications/UURemote.app/Contents/Helpers/uuyc-cli")
-        .args(["device", "status", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "无法确认官方 UU 状态 / Cannot confirm official UU connection state")?;
-    let mut stdout = child.stdout.take().ok_or("Cannot read official UU state")?;
-    nonblocking(&stdout)?;
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let mut bytes = Vec::new();
-    loop {
-        drain(&mut stdout, &mut bytes);
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|_| "Cannot query official UU state")?
+    let mut command = Command::new("/Applications/UURemote.app/Contents/Helpers/uuyc-cli");
+    command.args(["device", "status", "--json"]);
+    let response = process::json_output(&mut command, Duration::from_secs(8))?;
+    if response["success"] == true {
+        if let Some(active) = response["data"]["hasActiveConnections"].as_bool() {
+            return Ok(active);
+        }
+    }
+    Err("无法确认官方 UU 状态 / Cannot confirm official UU connection state".into())
+}
+
+/// Until the protocol supports multiple device peers on one signaling identity,
+/// serialize them account-wide. Reusing the same device's broker stays allowed.
+fn connection_lock(socket: &Path) -> Result<File, String> {
+    let directory = socket.parent().ok_or("Missing connection directory")?;
+    let lock = private_lock(&directory.join("connection.lock"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err("另一台设备正在使用 UU 连接；请先结束其本地终端 / Another device is using the UU connection; close its local clients first".into());
+    }
+    // Old brokers predate the account-wide lock. Detect a live owned socket
+    // before starting a new identity, preserving those already-running sessions.
+    for entry in
+        std::fs::read_dir(directory).map_err(|_| "Cannot inspect existing UU connections")?
+    {
+        let entry = entry.map_err(|_| "Cannot inspect existing UU connections")?;
+        let path = entry.path();
+        let metadata =
+            std::fs::symlink_metadata(&path).map_err(|_| "Cannot inspect existing UU socket")?;
+        if path != socket
+            && metadata.file_type().is_socket()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && path.extension().is_some_and(|value| value == "sock")
+            && available(&path)?
         {
-            drain(&mut stdout, &mut bytes);
-            let response: Value = serde_json::from_slice(&bytes)
-                .map_err(|_| "Cannot confirm official UU connection state")?;
-            if status.success() && response["success"] == true {
-                if let Some(active) = response["data"]["hasActiveConnections"].as_bool() {
-                    return Ok(active);
-                }
-            }
-            return Err(
-                "无法确认官方 UU 状态 / Cannot confirm official UU connection state".into(),
-            );
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("官方 UU 状态查询超时 / Official UU state query timed out".into());
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn nonblocking(file: &impl AsRawFd) -> Result<(), String> {
-    let fd = file.as_raw_fd();
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err("Cannot read background process state".into());
-    }
-    Ok(())
-}
-
-/// Drain pipes even after the retained diagnostic limit, preventing child-side
-/// backpressure. Only bounded, already-redacted startup errors reach the caller.
-fn drain(reader: &mut impl Read, retained: &mut Vec<u8>) {
-    let mut buffer = [0; 4096];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => retained.extend_from_slice(&buffer[..n.min(32768 - retained.len())]),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            return Err("另一台设备的共享后台仍在线 / Another device's shared UU connection is still active".into());
         }
     }
+    Ok(lock)
 }
 
 /// Start a detached, compiled login helper and explicitly inherit only the lock
 /// needed by the backend. All credentials stay in that child's environment.
 fn spawn(root: &Path, device: &str, socket: &Path, lock: &File) -> Result<Child, String> {
+    let identity_lock = connection_lock(socket)?;
     if official_connection_active()? {
         return Err("官方 UU 正在远控，未启动独立连接 / Official UU has an active remote connection; a separate connection was not started".into());
     }
@@ -196,18 +176,23 @@ fn spawn(root: &Path, device: &str, socket: &Path, lock: &File) -> Result<Child,
         return Err("请重新构建登录辅助程序 / Rebuild first: python3 scripts/build.py".into());
     }
     let fd = lock.as_raw_fd();
+    let identity_fd = identity_lock.as_raw_fd();
     let mut command = Command::new(helper);
     command
         .arg(root.join("bin/uuremote-viewer"))
         .args(["terminal-server", device])
         .arg(socket)
         .env("UU_TERMINAL_LOCK_FD", fd.to_string())
+        .env("UU_CONNECTION_LOCK_FD", identity_fd.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     unsafe {
         command.pre_exec(move || {
-            if libc::setsid() < 0 || libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+            if libc::setsid() < 0
+                || libc::fcntl(fd, libc::F_SETFD, 0) < 0
+                || libc::fcntl(identity_fd, libc::F_SETFD, 0) < 0
+            {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -224,6 +209,39 @@ pub(crate) fn ensure(root: &Path, device: &str) -> Result<PathBuf, String> {
         spawn(root, device, &socket, file)
     })?;
     Ok(socket)
+}
+
+/// Stopping an absent broker is idempotent and never starts one. The per-device
+/// lock confirms process exit after the IPC acknowledgement, not just socket EOF.
+pub(crate) fn disconnect(device: &str) -> Result<Value, String> {
+    let (socket, lock_path) = runtime_paths(device)?;
+    let lock = private_lock(&lock_path)?;
+    let acquired = || unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    if !available(&socket)? {
+        if !acquired() {
+            return Err(
+                "连接正在启动或关闭，请稍后重试 / Connection is starting or closing; retry shortly"
+                    .into(),
+            );
+        }
+        return Ok(json!({"disconnected":true,"already_stopped":true,"cleanup_confirmed":null}));
+    }
+    let reply = request(&socket, &json!("Disconnect"), Duration::from_secs(15))?;
+    let response=reply.get("Disconnected").filter(|value|value["cleanup_confirmed"].is_boolean()&&value["pending_sessions"].is_array())
+        .ok_or("后台不支持主动断开；关闭本地终端后等待自动退出 / Broker cannot disconnect explicitly; close local clients and wait for idle exit")?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !acquired() {
+        if Instant::now() >= deadline {
+            return Err(
+                "等待共享连接退出超时 / Timed out waiting for shared connection exit".into(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let mut report = response.clone();
+    report["disconnected"] = json!(true);
+    report["already_stopped"] = json!(false);
+    Ok(report)
 }
 
 fn ensure_with(
@@ -259,24 +277,27 @@ fn ensure_with(
     if available(socket)? {
         return Ok(());
     }
-    let mut child = spawn(&lock)?;
+    let mut child = ChildGuard(Some(spawn(&lock)?));
     let mut stderr = child
+        .child()
         .stderr
         .take()
         .ok_or("Cannot read shared connection startup state")?;
-    nonblocking(&stderr)?;
+    process::nonblocking(&stderr)?;
     let mut errors = Vec::new();
     loop {
-        drain(&mut stderr, &mut errors);
+        process::drain(&mut stderr, &mut errors, 32768);
         if available(socket)? {
+            child.detach();
             return Ok(());
         }
         if child
+            .child()
             .try_wait()
             .map_err(|_| "Cannot inspect shared connection startup")?
             .is_some()
         {
-            drain(&mut stderr, &mut errors);
+            process::drain(&mut stderr, &mut errors, 32768);
             return Err(String::from_utf8_lossy(&errors)
                 .lines()
                 .last()
@@ -286,15 +307,15 @@ fn ensure_with(
         if Instant::now() >= deadline {
             // Only this launcher's child is stopped; never target other clients.
             unsafe {
-                libc::kill(child.id() as i32, libc::SIGTERM);
+                libc::kill(child.child().id() as i32, libc::SIGTERM);
             }
             let grace = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < grace && child.try_wait().ok().flatten().is_none() {
-                drain(&mut stderr, &mut errors);
+            while Instant::now() < grace && child.child().try_wait().ok().flatten().is_none() {
+                process::drain(&mut stderr, &mut errors, 32768);
                 std::thread::sleep(Duration::from_millis(30));
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.child().kill();
+            let _ = child.child().wait();
             return Err("启动共享后台超时 / Timed out starting shared UU connection".into());
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -417,13 +438,15 @@ mod tests {
 
     impl Directory {
         fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = PathBuf::from(format!(
-                "/private/tmp/uu-native-test-{}-{}",
+                "/private/tmp/uu-native-test-{}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos()
+                    .as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             private_directory(&path).unwrap();
             Self(path)
@@ -544,5 +567,47 @@ mod tests {
             unsafe { libc::flock(descriptor.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
+    }
+
+    /// One inherited account lock excludes other devices after the launcher
+    /// closes its descriptor, then releases when that broker child exits.
+    #[test]
+    fn inherited_connection_lock_prevents_cross_device_eviction() {
+        let directory = Directory::new();
+        let first = directory.0.join("first.sock");
+        let second = directory.0.join("second.sock");
+        let lock = connection_lock(&first).unwrap();
+        let children = Children::default();
+        let mut child = children.spawn(&lock, &first, false).unwrap();
+        drop(lock);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !available(&first).unwrap() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(connection_lock(&second).is_err());
+        children.stop(&first);
+        // Children::stop owns waitpid-based fixture cleanup; Child::wait may
+        // therefore return ECHILD, but it must never leave a live child behind.
+        let _ = child.wait();
+        assert!(connection_lock(&second).is_ok());
+    }
+
+    /// A live legacy broker owns only its device lock. Its Ping socket must
+    /// still prevent a new device from creating a competing signal identity.
+    #[test]
+    fn preexisting_legacy_socket_prevents_cross_device_startup() {
+        let directory = Directory::new();
+        let first = directory.0.join("first.sock");
+        let children = Children::default();
+        ensure_with(
+            &first,
+            &directory.0.join("first.lock"),
+            Duration::from_secs(3),
+            |file| children.spawn(file, &first, false),
+        )
+        .unwrap();
+        assert!(connection_lock(&directory.0.join("second.sock")).is_err());
+        children.stop(&first);
     }
 }

@@ -1,0 +1,191 @@
+"""Run named-target commands against fake IPC and device-list processes.
+
+The installed Rust executables, descriptor inheritance and Unix sockets are real;
+UU discovery responses, PowerShell and SSH are simulated. No remote session opens.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import unittest
+import uuid
+
+from test_native_terminal import read_frame, write_frame
+
+ROOT = Path(__file__).resolve().parent.parent
+FRONTEND = ROOT / "bin/uu-headless"
+
+
+class Endpoint:
+    """A synthetic UU device with Ping, List and a scoped SSH-check handshake."""
+
+    def __init__(self):
+        self.device = uuid.uuid4().hex[:16]
+        directory = Path("/private/tmp") / f"uu-headless-{os.geteuid()}"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        self.path = directory / (hashlib.sha256(self.device.encode()).hexdigest()[:20] + ".sock")
+        self.lock_path = self.path.with_suffix(".lock")
+        self.lock_preexisted = self.lock_path.exists()
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(self.path))  # Exclusive bind; never unlink an existing path.
+        self.listener.listen(4)
+        self.listener.settimeout(0.1)
+        self.stop = threading.Event()
+        self.messages = []
+        self.error = None
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+
+    def serve(self):
+        try:
+            while not self.stop.is_set():
+                try:
+                    connection, _ = self.listener.accept()
+                except socket.timeout:
+                    continue
+                with connection:
+                    connection.settimeout(4)
+                    message = read_frame(connection)
+                    self.messages.append(message)
+                    if message == "Ping":
+                        write_frame(connection, {"Pong": 1})
+                    elif message == "List":
+                        write_frame(connection, {"Sessions": []})
+                    elif message == "Disconnect":
+                        write_frame(connection, {"Disconnected": {"cleanup_confirmed": True,
+                                                                  "pending_sessions": [], "ownership_unconfirmed": False}})
+                    else:
+                        assert "Open" in message and message["Open"]["session"] is None
+                        write_frame(connection, {"ReadyScoped": {"session": 9, "owned": 9}})
+                        write_frame(connection, {"Output": list(b"PS C:\\> ")})
+                        message = read_frame(connection)
+                        assert "Input" in message
+                        command = bytes(message["Input"])
+                        assert b"test@192.0.2.10" in command
+                        write_frame(connection, {"Output": list(b"\r\nlinux-host\r\ntest\r\nLinux\r\n__UU_CHECK_0__\r\n")})
+                        write_frame(connection, {"Exit": 0})
+                        assert read_frame(connection) == "Close"
+                        write_frame(connection, "Closed")
+        except Exception as error:
+            if not self.stop.is_set():
+                self.error = error
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_error):
+        self.stop.set()
+        self.thread.join(timeout=5)
+        self.listener.close()
+        self.path.unlink()
+        if not self.lock_preexisted:
+            self.lock_path.unlink(missing_ok=True)
+
+
+@unittest.skipUnless(FRONTEND.is_file(), "Build the native client first")
+class TargetCliTests(unittest.TestCase):
+    def run_cli(self, *arguments):
+        return subprocess.run([str(FRONTEND), *arguments], capture_output=True, text=True, timeout=8)
+
+    def test_symlink_entry_resolves_its_installed_configuration(self):
+        """Installing the short command elsewhere must not change the config root."""
+        with tempfile.TemporaryDirectory(prefix="uu-target-", dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            (root / "app/bin").mkdir(parents=True)
+            installed = root / "app/bin/uu-headless"
+            shutil.copy2(FRONTEND, installed)
+            (root / "app/config.json").write_text(json.dumps({"version": 2, "default": "pc", "targets": {
+                "pc": {"device_id": "a" * 16}}}))
+            entry = root / "uu"
+            entry.symlink_to(installed)
+            result = subprocess.run([str(entry), "targets", "--json"], capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)[0]["target"], "pc")
+
+    def test_named_gateway_route_reaches_backend_over_inherited_descriptor(self):
+        """Resolve the UU gateway and verify the full Close/Closed check sequence."""
+        with Endpoint() as endpoint, tempfile.TemporaryDirectory(prefix="uu-target-", dir="/private/tmp") as temporary:
+            config = Path(temporary) / "config.json"
+            config.write_text(json.dumps({"version": 2, "default": "pc", "targets": {
+                "pc": {"device_id": endpoint.device},
+                "server": {"via": "pc", "ssh": {"host": "192.0.2.10", "user": "test"}}}}))
+            result = self.run_cli("check", "server", "--config", str(config))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertIs(report["ok"], True)
+            self.assertEqual(report["target"], "server")
+            self.assertEqual(report["via_uu_device"], endpoint.device)
+            self.assertIsNone(endpoint.error)
+
+    def test_direct_target_check_does_not_open_a_remote_shell(self):
+        """The terminal-service probe lists metadata; it never sends Open."""
+        with Endpoint() as endpoint, tempfile.TemporaryDirectory(prefix="uu-target-", dir="/private/tmp") as temporary:
+            config = Path(temporary) / "config.json"
+            config.write_text(json.dumps({"version": 2, "default": "pc", "targets": {
+                "pc": {"device_id": endpoint.device}}}))
+            result = self.run_cli("check", "pc", "--config", str(config))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["kind"], "terminal-service")
+            self.assertEqual(endpoint.messages, ["Ping", "List"])
+            self.assertIsNone(endpoint.error)
+
+    def test_explicit_device_id_is_usable_with_invalid_alias_configuration(self):
+        """A discovered UU ID can be used without setting up aliases first."""
+        with Endpoint() as endpoint, tempfile.TemporaryDirectory(prefix="uu-target-", dir="/private/tmp") as temporary:
+            config = Path(temporary) / "config.json"
+            config.write_text("invalid alias configuration")
+            result = self.run_cli("check", endpoint.device, "--config", str(config))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(endpoint.messages, ["Ping", "List"])
+
+    def test_disconnect_uses_existing_ipc_without_starting_another_connection(self):
+        """The stop command talks only to the existing local fake endpoint."""
+        with Endpoint() as endpoint:
+            result = self.run_cli("disconnect", endpoint.device)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIs(json.loads(result.stdout)["disconnected"], True)
+            self.assertEqual(endpoint.messages, ["Ping", "Disconnect"])
+
+    def test_disconnect_absent_connection_does_not_require_a_backend_or_login(self):
+        """An already stopped connection is a no-op, not a fresh UU connection."""
+        device = uuid.uuid4().hex[:16]
+        key = hashlib.sha256(device.encode()).hexdigest()[:20]
+        lock = Path("/private/tmp") / f"uu-headless-{os.geteuid()}" / (key + ".lock")
+        try:
+            with tempfile.TemporaryDirectory(prefix="uu-stop-", dir="/private/tmp") as temporary:
+                root = Path(temporary)
+                (root / "bin").mkdir()
+                executable = root / "bin/uu-headless"
+                shutil.copy2(FRONTEND, executable)
+                result = subprocess.run([str(executable), "disconnect", device],
+                                        capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertIs(report["already_stopped"], True)
+                self.assertIsNone(report["cleanup_confirmed"])
+        finally:
+            lock.unlink(missing_ok=True)
+
+    def test_device_discovery_ignores_connection_config_and_uses_readonly_mode(self):
+        """A fake login helper accepts only discovery, never any connect mode."""
+        with tempfile.TemporaryDirectory(prefix="uu-discovery-", dir="/private/tmp") as temporary:
+            root = Path(temporary)
+            (root / "bin").mkdir()
+            installed = root / "bin/uu-headless"
+            shutil.copy2(FRONTEND, installed)
+            (root / "config.json").write_text("invalid routing configuration")
+            helper = root / "bin/uu-headless-login"
+            helper.write_text('#!/usr/bin/python3\nimport json,sys\nassert sys.argv[2:] == ["device-list-json"]\nprint(json.dumps([{"id":"a"*16,"name":"PC","online":True}]))\n')
+            helper.chmod(0o700)
+            result = subprocess.run([str(installed), "devices", "--json"], capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)[0]["name"], "PC")
+
+
+if __name__ == "__main__":
+    unittest.main()

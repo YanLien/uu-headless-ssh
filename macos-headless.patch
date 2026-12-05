@@ -1222,6 +1222,1063 @@ index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d10
 +    }
 +    Ok(())
  }
+diff --git a/src/viewer/tools/execution.rs b/src/viewer/tools/execution.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce161a31b00225d65109f910ea2f79989925951a
+--- /dev/null
++++ b/src/viewer/tools/execution.rs
+@@ -0,0 +1,797 @@
++//! Noninteractive jobs reuse the owned-session broker. Scripts and terminal
++//! bytes stay in memory; results explicitly describe a merged terminal stream.
++use super::{
++    ssh,
++    terminal_ipc::{self, Message},
++};
++use base64::Engine;
++use serde::{Deserialize, Serialize};
++use serde_json::{json, Value};
++use std::{path::Path, time::Duration};
++use tokio::net::UnixStream;
++
++const SCRIPT_LIMIT: usize = 65536;
++
++#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum Shell {
++    Sh,
++
++    Powershell,
++
++    Pwsh,
++
++    Cmd,
++}
++
++impl Shell {
++    /// Recognize executable descriptors only, never execute a host-supplied path.
++    pub fn detect(value: &Value) -> Option<Self> {
++        let name = value
++            .as_str()?
++            .trim()
++            .trim_matches('"')
++            .rsplit(['\\', '/'])
++            .next()?
++            .to_ascii_lowercase();
++        match name.as_str() {
++            "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" => Some(Self::Sh),
++            "powershell" | "powershell.exe" => Some(Self::Powershell),
++            "pwsh" | "pwsh.exe" => Some(Self::Pwsh),
++            "cmd" | "cmd.exe" => Some(Self::Cmd),
++            _ => None,
++        }
++    }
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct Request {
++    version: u32,
++
++    target: String,
++
++    shell: String,
++
++    timeout_seconds: u64,
++
++    output_limit: usize,
++
++    cwd: Option<String>,
++
++    script: Option<String>,
++
++    argv: Option<Vec<String>>,
++
++    stdin: bool,
++
++    ssh: Option<ssh::Target>,
++
++    pub json: bool,
++}
++
++impl Request {
++    pub fn load() -> Result<Self, String> {
++        let encoded = std::env::var("UU_EXEC_REQUEST")
++            .map_err(|_| "执行请求缺失 / Execution request is missing")?;
++        if encoded.len() > 120000 {
++            return Err("执行请求过大 / Execution request is too large".into());
++        }
++        let request: Self = serde_json::from_str(&encoded)
++            .map_err(|_| "执行请求格式无效 / Invalid execution request")?;
++        request.validate()?;
++        Ok(request)
++    }
++
++    fn validate(&self) -> Result<(), String> {
++        if self.version != 1
++            || !["auto", "sh", "powershell", "pwsh", "cmd"].contains(&self.shell.as_str())
++            || !(1..=86400).contains(&self.timeout_seconds)
++            || !(1024..=16 * 1024 * 1024).contains(&self.output_limit)
++            || usize::from(self.stdin)
++                + usize::from(self.script.is_some())
++                + usize::from(self.argv.is_some())
++                != 1
++            || self
++                .argv
++                .as_ref()
++                .is_some_and(|argv| argv.first().is_none_or(String::is_empty))
++        {
++            return Err("执行参数无效 / Invalid execution parameters".into());
++        }
++        let mut size = 0;
++        for value in self
++            .script
++            .iter()
++            .chain(self.argv.iter().flatten())
++            .chain(self.cwd.iter())
++        {
++            size += value.len();
++            if value.contains('\0') {
++                return Err("执行内容包含 NUL / Execution input contains NUL".into());
++            }
++        }
++        if size > SCRIPT_LIMIT {
++            return Err("执行内容过大 / Execution input exceeds limit".into());
++        }
++        if let Some(route) = &self.ssh {
++            route.validate()?;
++        }
++        Ok(())
++    }
++
++    fn choose_shell(&self, detected: Option<Shell>) -> Result<Shell, &'static str> {
++        let shell = match self.shell.as_str() {
++            "sh" => Shell::Sh,
++            "powershell" => Shell::Powershell,
++            "pwsh" => Shell::Pwsh,
++            "cmd" => Shell::Cmd,
++            _ if self.ssh.is_some() => Shell::Sh,
++            _ => detected.ok_or("unknown_shell_specify_shell")?,
++        };
++        if self.ssh.is_some()
++            && (!matches!(detected, Some(Shell::Powershell | Shell::Pwsh)) || shell != Shell::Sh)
++        {
++            return Err("ssh_execution_requires_powershell_gateway_and_posix_destination");
++        }
++        Ok(shell)
++    }
++}
++
++#[derive(Serialize)]
++pub struct Outcome {
++    ok: bool,
++
++    target: String,
++
++    output: String,
++
++    terminal_output_base64: String,
++
++    output_kind: &'static str,
++
++    exit_code: Option<i64>,
++
++    timed_out: bool,
++
++    cancelled: bool,
++
++    output_truncated: bool,
++
++    cleanup_confirmed: bool,
++
++    session_id: Option<u32>,
++
++    error: Option<&'static str>,
++}
++
++impl Outcome {
++    fn new(target: String) -> Self {
++        Self {
++            ok: false,
++            target,
++            output: String::new(),
++            terminal_output_base64: String::new(),
++            output_kind: "merged_terminal",
++            exit_code: None,
++            timed_out: false,
++            cancelled: false,
++            output_truncated: false,
++            cleanup_confirmed: true,
++            session_id: None,
++            error: None,
++        }
++    }
++
++    pub fn status(&self) -> i32 {
++        if !self.cleanup_confirmed {
++            return 1;
++        }
++        if self.timed_out {
++            return 124;
++        }
++        if self.cancelled {
++            return 130;
++        }
++        match self.exit_code {
++            Some(0) if self.error.is_none() => 0,
++            Some(code) if (1..=255).contains(&code) => code as i32,
++            _ => 1,
++        }
++    }
++
++    pub fn print(&self, json: bool) {
++        if json {
++            println!(
++                "{}",
++                serde_json::to_string(self).unwrap_or_else(|_| "{\"ok\":false}".into())
++            );
++        } else {
++            use std::io::Write;
++            let _ = std::io::stdout().write_all(self.output.as_bytes());
++            if let Some(error) = self.error {
++                eprintln!(
++                    "uu exec: {error}; cleanup_confirmed={}",
++                    self.cleanup_confirmed
++                );
++            }
++        }
++    }
++}
++
++fn posix(value: &str) -> String {
++    format!("'{}'", value.replace('\'', "'\\''"))
++}
++
++fn powershell(value: &str) -> String {
++    format!("'{}'", value.replace('\'', "''"))
++}
++
++/// CRT quoting is needed for native programs launched by Windows PowerShell 5,
++/// whose normal native argument passing otherwise loses embedded quotes.
++fn windows_arg(value: &str) -> String {
++    if !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || c == '"') {
++        return value.into();
++    }
++    let mut result = String::from("\"");
++    let mut slashes = 0;
++    for c in value.chars() {
++        if c == '\\' {
++            slashes += 1;
++            continue;
++        }
++        if c == '"' {
++            result.push_str(&"\\".repeat(slashes * 2 + 1));
++            result.push('"');
++        } else {
++            result.push_str(&"\\".repeat(slashes));
++            result.push(c);
++        }
++        slashes = 0;
++    }
++    result.push_str(&"\\".repeat(slashes * 2));
++    result.push('"');
++    result
++}
++
++fn encoded_ps(script: &str) -> String {
++    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
++    base64::engine::general_purpose::STANDARD.encode(bytes)
++}
++
++struct Launch {
++    command: Vec<u8>,
++
++    payload: Vec<u8>,
++}
++
++fn build(
++    request: &Request,
++    shell: Shell,
++    gateway: Option<Shell>,
++    nonce: &str,
++) -> Result<Launch, String> {
++    let begin = format!("__UU_EXEC_BEGIN_{nonce}__");
++    let ready = format!("__UU_EXEC_READY_{nonce}__");
++    let end = format!("__UU_EXEC_END_{nonce}__");
++    let input_end = format!("__UU_EXEC_INPUT_{nonce}__");
++    let (program, payload) = if shell == Shell::Sh {
++        let script = if let Some(argv) = &request.argv {
++            argv.iter()
++                .map(|arg| posix(arg))
++                .collect::<Vec<_>>()
++                .join(" ")
++        } else {
++            request.script.clone().unwrap_or_default()
++        };
++        let script = if let Some(cwd) = &request.cwd {
++            format!("cd -- {} && {{\n{script}\n}}", posix(cwd))
++        } else {
++            script
++        };
++        let bootstrap = format!(
++            r#"stty -echo 2>/dev/null || :; printf '%s%s%s\n' '__UU_EXEC_READY_' '{nonce}' '__'; d=; while IFS= read -r l; do l=${{l%$(printf '\r')}}; [ "$l" = '{input_end}' ] && break; d=$d$l; [ ${{#d}} -le 1048576 ] || exit 125; done; c=$(printf '%s' "$d" | base64 -d 2>/dev/null; r=$?; printf '.'; exit "$r") || c=$(printf '%s' "$d" | base64 -D 2>/dev/null; r=$?; printf '.'; exit "$r") || exit 125; c=${{c%.}}; printf '%s%s%s\n' '__UU_EXEC_BEGIN_' '{nonce}' '__'; sh -c "$c"; r=$?; printf '\n%s%s%s%d%s\n' '__UU_EXEC_END_' '{nonce}' '__' "$r" '__'; exit "$r""#
++        );
++        (format!("sh -c {}", posix(&bootstrap)), script.into_bytes())
++    } else {
++        let native = request.argv.as_ref().map(|args| {
++            args.iter()
++                .skip(1)
++                .map(|arg| windows_arg(arg))
++                .collect::<Vec<_>>()
++                .join(" ")
++        });
++        let payload=serde_json::to_vec(&json!({"script":request.script,"argv":request.argv,"cwd":request.cwd,"native_arguments":native})).map_err(|_|"Cannot encode execution payload")?;
++        let mode = if shell == Shell::Cmd {
++            "cmd"
++        } else {
++            "powershell"
++        };
++        let child = format!(
++            r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); [Console]::WriteLine('{ready}'); $b=[Text.StringBuilder]::new(); $l=[Text.StringBuilder]::new(); while($true){{$k=[Console]::ReadKey($true).KeyChar; if($k -eq [char]13 -or $k -eq [char]10){{if($l.ToString() -eq '{input_end}'){{break}}; [void]$b.Append($l); [void]$l.Clear()}}else{{[void]$l.Append($k)}}; if($b.Length+$l.Length -gt 1048576){{exit 125}}}}; [Console]::WriteLine('{begin}'); try{{$r=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b.ToString()))|ConvertFrom-Json; if($r.cwd){{Set-Location -LiteralPath $r.cwd}}; if($r.argv -or '{mode}' -eq 'cmd'){{$i=[Diagnostics.ProcessStartInfo]::new(); $i.UseShellExecute=$false; $i.WorkingDirectory=(Get-Location).ProviderPath; if($r.argv){{$i.FileName=[string]$r.argv[0]; if($i.PSObject.Properties['ArgumentList']){{foreach($a in $r.argv|Select-Object -Skip 1){{$i.ArgumentList.Add([string]$a)}}}}else{{$i.Arguments=$r.native_arguments}}}}else{{$i.FileName=$env:ComSpec; $i.Arguments='/d /s /c "'+$r.script+'"'}}; $p=[Diagnostics.Process]::Start($i); $p.WaitForExit(); exit $p.ExitCode}}; $global:LASTEXITCODE=0; & ([scriptblock]::Create([string]$r.script)); $uok=$?; if(-not $uok){{if($global:LASTEXITCODE -ne 0){{exit $global:LASTEXITCODE}}; exit 1}}; exit 0}}catch{{[Console]::Error.WriteLine($_.ToString());exit 1}}"#
++        );
++        let executable = if shell == Shell::Pwsh {
++            "pwsh"
++        } else {
++            "powershell"
++        };
++        let arguments = format!(
++            "-NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
++            encoded_ps(&child)
++        );
++        let outer = format!(
++            r#"$ErrorActionPreference='Stop'; try{{$i=[Diagnostics.ProcessStartInfo]::new();$i.FileName={};$i.Arguments={};$i.UseShellExecute=$false;$p=[Diagnostics.Process]::Start($i);$p.WaitForExit();$u=$p.ExitCode}}catch{{$u=127}};[Console]::WriteLine();[Console]::WriteLine(('{end}'+$u+'__'));exit $u"#,
++            powershell(executable),
++            powershell(&arguments)
++        );
++        let program=match gateway {
++            Some(Shell::Powershell|Shell::Pwsh)=>format!("{executable} {arguments}; $uuExecStatus=$LASTEXITCODE; [Console]::WriteLine(); [Console]::WriteLine(('{end}'+$uuExecStatus+'__'))"),
++            Some(Shell::Cmd)=>format!("cmd /v:on /s /c \"{executable} {arguments} & set uuExecStatus=!errorlevel! & echo. & echo {end}!uuExecStatus!__ & exit /b !uuExecStatus!\""),
++            _=>format!("{executable} -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",encoded_ps(&outer)),
++        };
++        (program, payload)
++    };
++    if payload.len() > 512 * 1024 {
++        return Err("执行内容编码后过大 / Encoded execution input is too large".into());
++    }
++    let command = if let Some(route) = &request.ssh {
++        let args = route.execution_arguments(&program)?;
++        let executable = if gateway == Some(Shell::Pwsh) {
++            "pwsh"
++        } else {
++            "powershell"
++        };
++        let outer = format!(
++            r#"try{{$i=[Diagnostics.ProcessStartInfo]::new();$i.FileName='ssh';$i.Arguments={};$i.UseShellExecute=$false;$p=[Diagnostics.Process]::Start($i);$p.WaitForExit();$u=$p.ExitCode}}catch{{$u=127}};[Console]::WriteLine();[Console]::WriteLine(('{end}'+$u+'__'));exit $u"#,
++            powershell(
++                &args
++                    .iter()
++                    .map(|arg| windows_arg(arg))
++                    .collect::<Vec<_>>()
++                    .join(" ")
++            )
++        );
++        format!(
++            "{executable} -NoLogo -NoProfile -NonInteractive -EncodedCommand {}\r",
++            encoded_ps(&outer)
++        )
++    } else {
++        format!("{program}\r")
++    };
++    let data = base64::engine::general_purpose::STANDARD.encode(payload);
++    let mut framed = Vec::new();
++    for block in data.as_bytes().chunks(512) {
++        framed.extend_from_slice(block);
++        framed.extend_from_slice(b"\r\n");
++    }
++    framed.extend_from_slice(input_end.as_bytes());
++    framed.extend_from_slice(b"\r\n");
++    Ok(Launch {
++        command: command.into_bytes(),
++        payload: framed,
++    })
++}
++
++/// Scan framed control markers while retaining only bounded terminal output.
++/// Echoed bootstrap/input bytes are discarded before BEGIN, never returned.
++struct Decoder {
++    ready: Vec<u8>,
++
++    begin: Vec<u8>,
++
++    end: Vec<u8>,
++
++    pending: Vec<u8>,
++
++    output: Vec<u8>,
++
++    limit: usize,
++
++    is_ready: bool,
++
++    started: bool,
++
++    code: Option<i64>,
++
++    overflow: bool,
++}
++
++fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
++    haystack
++        .windows(needle.len())
++        .position(|window| window == needle)
++}
++
++impl Decoder {
++    fn new(nonce: &str, limit: usize) -> Self {
++        Self {
++            ready: format!("__UU_EXEC_READY_{nonce}__").into_bytes(),
++            begin: format!("__UU_EXEC_BEGIN_{nonce}__").into_bytes(),
++            end: format!("__UU_EXEC_END_{nonce}__").into_bytes(),
++            pending: Vec::new(),
++            output: Vec::new(),
++            limit,
++            is_ready: false,
++            started: false,
++            code: None,
++            overflow: false,
++        }
++    }
++
++    fn push(&mut self, bytes: &[u8]) {
++        if self.code.is_some() || self.overflow {
++            return;
++        }
++        self.pending.extend_from_slice(bytes);
++        if !self.is_ready {
++            if let Some(index) = position(&self.pending, &self.ready) {
++                if let Some(newline) = self.pending[index + self.ready.len()..]
++                    .iter()
++                    .position(|b| *b == b'\n')
++                {
++                    self.pending.drain(..index + self.ready.len() + newline + 1);
++                    self.is_ready = true;
++                }
++            }
++        }
++        if self.is_ready && !self.started {
++            if let Some(index) = position(&self.pending, &self.begin) {
++                if let Some(newline) = self.pending[index + self.begin.len()..]
++                    .iter()
++                    .position(|b| *b == b'\n')
++                {
++                    self.pending.drain(..index + self.begin.len() + newline + 1);
++                    self.started = true;
++                }
++            }
++        }
++        if let Some(index) = position(&self.pending, &self.end) {
++            let from = index + self.end.len();
++            if let Some(length) = position(&self.pending[from..], b"__") {
++                let number = &self.pending[from..from + length];
++                if number.len() <= 11
++                    && number
++                        .iter()
++                        .enumerate()
++                        .all(|(i, b)| b.is_ascii_digit() || i == 0 && *b == b'-')
++                {
++                    if let Ok(code) = std::str::from_utf8(number).unwrap_or("").parse::<i64>() {
++                        if self.started {
++                            self.append(&self.pending[..index].to_vec());
++                            if self.output.ends_with(b"\r\n") {
++                                self.output.truncate(self.output.len() - 2);
++                            } else if self.output.ends_with(b"\n") {
++                                self.output.pop();
++                            }
++                        }
++                        self.code = Some(code);
++                    }
++                }
++            }
++        }
++        if self.code.is_none() {
++            let keep = self.end.len() + 32;
++            if self.pending.len() > keep {
++                let length = self.pending.len() - keep;
++                if self.started {
++                    self.append(&self.pending[..length].to_vec());
++                }
++                self.pending.drain(..length);
++            }
++        }
++        if self.code.is_some() && self.output.len() > self.limit {
++            self.output.truncate(self.limit);
++            self.overflow = true;
++        }
++    }
++
++    fn append(&mut self, bytes: &[u8]) {
++        let room = (self.limit + 2).saturating_sub(self.output.len());
++        self.output
++            .extend_from_slice(&bytes[..bytes.len().min(room)]);
++        if bytes.len() > room {
++            self.output.truncate(self.limit);
++            self.overflow = true;
++        }
++    }
++
++    fn finish_partial(&mut self) {
++        if self.code.is_none() && self.started {
++            let pending = std::mem::take(&mut self.pending);
++            self.append(&pending);
++        }
++        if self.output.len() > self.limit {
++            self.output.truncate(self.limit);
++            self.overflow = true;
++        }
++    }
++}
++
++fn text(bytes: &[u8]) -> String {
++    let mut escape = ssh::Escape::default();
++    let plain: Vec<u8> = bytes
++        .iter()
++        .copied()
++        .filter(|byte| escape.text(*byte))
++        .collect();
++    String::from_utf8_lossy(&plain).replace("\r\n", "\n")
++}
++
++async fn stdin_script() -> Result<String, &'static str> {
++    use std::os::fd::{AsRawFd, FromRawFd};
++    if unsafe { libc::isatty(0) } == 1 {
++        return Err("script_stdin_requires_a_pipe");
++    }
++    let descriptor = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 3) };
++    if descriptor < 0 {
++        return Err("cannot_read_script_stdin");
++    }
++    let mut file = unsafe { std::fs::File::from_raw_fd(descriptor) };
++    let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
++    struct Restore(i32, i32);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            unsafe {
++                libc::fcntl(self.0, libc::F_SETFL, self.1);
++            }
++        }
++    }
++    if flags < 0 || unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
++    {
++        return Err("cannot_read_script_stdin");
++    }
++    let _restore = Restore(file.as_raw_fd(), flags);
++    let mut bytes = Vec::new();
++    let mut block = [0; 4096];
++    loop {
++        match std::io::Read::read(&mut file, &mut block) {
++            Ok(0) => break,
++            Ok(n) => {
++                bytes.extend_from_slice(&block[..n]);
++                if bytes.len() > SCRIPT_LIMIT {
++                    return Err("script_stdin_exceeds_limit");
++                }
++            }
++            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
++                tokio::time::sleep(Duration::from_millis(10)).await
++            }
++            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
++            Err(_) => return Err("cannot_read_script_stdin"),
++        }
++    }
++    let script = String::from_utf8(bytes).map_err(|_| "script_stdin_is_not_utf8")?;
++    if script.contains('\0') {
++        return Err("script_stdin_contains_nul");
++    }
++    Ok(script)
++}
++
++/// Always run Close/Closed outside the cancellable command operation. An OPEN
++/// still in flight is drained here so cleanup is confirmed even after timeout.
++pub async fn run(path: &Path, mut request: Request) -> Outcome {
++    let mut result = Outcome::new(request.target.clone());
++    let mut interrupt =
++        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
++            Ok(s) => s,
++            Err(_) => {
++                result.error = Some("cannot_watch_signals");
++                return result;
++            }
++        };
++    let mut terminate =
++        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
++            Ok(s) => s,
++            Err(_) => {
++                result.error = Some("cannot_watch_signals");
++                return result;
++            }
++        };
++    let mut hangup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
++        Ok(s) => s,
++        Err(_) => {
++            result.error = Some("cannot_watch_signals");
++            return result;
++        }
++    };
++    if request.stdin {
++        let input = tokio::select! {r=stdin_script()=>Some(r),_=interrupt.recv()=>None,_=terminate.recv()=>None,_=hangup.recv()=>None};
++        match input {
++            Some(Ok(script)) => {
++                request.script = Some(script);
++                request.stdin = false;
++            }
++            Some(Err(error)) => {
++                result.error = Some(error);
++                return result;
++            }
++            None => {
++                result.cancelled = true;
++                return result;
++            }
++        }
++    }
++    let socket = match UnixStream::connect(path).await {
++        Ok(socket) => socket,
++        Err(_) => {
++            result.error = Some("cannot_reach_shared_connection");
++            return result;
++        }
++    };
++    let (mut reader, writer) = socket.into_split();
++    // One task owns framing across timeout/cancellation. Dropping read_exact
++    // midway through a frame would otherwise corrupt the cleanup ACK stream.
++    let (received, mut incoming) = tokio::sync::mpsc::channel(64);
++    let reader_task = tokio::spawn(async move {
++        loop {
++            let frame = terminal_ipc::read(&mut reader).await;
++            let failed = frame.is_err();
++            if received.send(frame).await.is_err() || failed {
++                break;
++            }
++        }
++    });
++    let nonce = super::super::wire::uuid().replace('-', "");
++    let mut decoder = Decoder::new(&nonce, request.output_limit);
++    let (payload_error, mut payload_failed) = tokio::sync::mpsc::channel(1);
++    let mut payload_task = None;
++    let mut output_writer = Some(writer);
++    let mut attempted = false;
++    enum End {
++        Finished(Result<i64, &'static str>),
++        Timeout,
++        Cancelled,
++    }
++    let duration = request.timeout_seconds;
++    let end = {
++        let operation = async {
++            let writer = output_writer.as_mut().unwrap();
++            attempted = true;
++            terminal_ipc::write(writer, &Message::OpenExec)
++                .await
++                .map_err(|_| "cannot_open_execution_session")?;
++            let (owned, detected) = match incoming
++                .recv()
++                .await
++                .ok_or("execution_open_failed")?
++                .map_err(|_| "execution_open_failed")?
++            {
++                Message::ReadyExec {
++                    session: _,
++                    owned: Some(owned),
++                    shell,
++                } => (owned, shell),
++                Message::ReadyExec { .. } => return Err("execution_session_ownership_unconfirmed"),
++                _ => return Err("broker_does_not_support_execution"),
++            };
++            result.session_id = Some(owned);
++            let shell = request.choose_shell(detected)?;
++            let launch =
++                build(&request, shell, detected, &nonce).map_err(|_| "cannot_prepare_execution")?;
++            terminal_ipc::write(writer, &Message::Input(launch.command))
++                .await
++                .map_err(|_| "cannot_start_execution")?;
++            let mut payload = Some(launch.payload);
++            loop {
++                let response = tokio::select! {r=incoming.recv()=>r.ok_or("execution_transport_closed")?.map_err(|_|"execution_transport_closed")?,_=payload_failed.recv(),if payload_task.is_some()=>return Err("cannot_send_execution_input")};
++                match response {
++                    Message::Output(bytes) => {
++                        decoder.push(&bytes);
++                        if decoder.is_ready && payload.is_some() {
++                            let bytes = payload.take().unwrap();
++                            let mut writer = output_writer.take().unwrap();
++                            let failure = payload_error.clone();
++                            payload_task = Some(tokio::spawn(async move {
++                                for block in bytes.chunks(8192) {
++                                    if terminal_ipc::write(
++                                        &mut writer,
++                                        &Message::Input(block.to_vec()),
++                                    )
++                                    .await
++                                    .is_err()
++                                    {
++                                        let _ = failure.send(()).await;
++                                        break;
++                                    }
++                                }
++                                writer
++                            }));
++                        }
++                        if decoder.overflow {
++                            return Err("output_limit_exceeded");
++                        }
++                        if let Some(code) = decoder.code {
++                            return if decoder.started {
++                                Ok(code)
++                            } else {
++                                Err("remote_bootstrap_failed")
++                            };
++                        }
++                    }
++                    Message::Exit(code) => {
++                        return if decoder.started {
++                            Ok(code)
++                        } else {
++                            Err("remote_shell_exited_before_execution")
++                        }
++                    }
++                    Message::Failure(_) | Message::Error => return Err("remote_execution_failed"),
++                    _ => {}
++                }
++            }
++        };
++        tokio::pin!(operation);
++        tokio::select! {
++            value=&mut operation=>End::Finished(value),
++            _=tokio::time::sleep(Duration::from_secs(duration))=>End::Timeout,
++            _=interrupt.recv()=>End::Cancelled,
++            _=terminate.recv()=>End::Cancelled,
++            _=hangup.recv()=>End::Cancelled,
++        }
++    };
++    match end {
++        End::Finished(Ok(code)) => result.exit_code = Some(code),
++        End::Finished(Err(error)) => result.error = Some(error),
++        End::Timeout => {
++            result.timed_out = true;
++            result.error = Some("execution_timed_out");
++        }
++        End::Cancelled => result.cancelled = true,
++    }
++    // Recover the write half after its bounded payload send. If canceled while
++    // sending, aborting drops that half and the server's EOF path still cleans.
++    if let Some(mut task) = payload_task.take() {
++        match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
++            Ok(Ok(writer)) => output_writer = Some(writer),
++            _ => {
++                task.abort();
++                let _ = task.await;
++            }
++        }
++    }
++    decoder.finish_partial();
++    result.output = text(&decoder.output);
++    result.terminal_output_base64 =
++        base64::engine::general_purpose::STANDARD.encode(&decoder.output);
++    result.output_truncated = decoder.overflow;
++    if attempted {
++        result.cleanup_confirmed = false;
++        if let Some(writer) = output_writer.as_mut() {
++            let _ = tokio::time::timeout(
++                Duration::from_secs(2),
++                terminal_ipc::write(writer, &Message::Close),
++            )
++            .await;
++        }
++        let cleaned = async {
++            loop {
++                match incoming.recv().await {
++                    Some(Ok(Message::Closed)) => return true,
++                    Some(Ok(Message::ReadyExec { owned, .. })) => {
++                        if result.session_id.is_none() {
++                            result.session_id = owned;
++                        }
++                    }
++                    Some(Ok(Message::Failure(_))) | Some(Err(_)) | None => return false,
++                    _ => {}
++                }
++            }
++        };
++        result.cleanup_confirmed = tokio::time::timeout(Duration::from_secs(8), cleaned)
++            .await
++            .unwrap_or(false);
++    }
++    if !result.cleanup_confirmed {
++        result.error = Some("execution_cleanup_unconfirmed");
++    }
++    reader_task.abort();
++    let _ = reader_task.await;
++    result.ok = result.exit_code == Some(0)
++        && result.error.is_none()
++        && !result.cancelled
++        && !result.timed_out
++        && result.cleanup_confirmed;
++    result
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/src/viewer/tools/execution/tests.rs b/src/viewer/tools/execution/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c163942ebb114b71c5f4dd493d03e8a4b2358bdb
+--- /dev/null
++++ b/src/viewer/tools/execution/tests.rs
+@@ -0,0 +1,248 @@
++//! Real local sh processes check framing and exit semantics; the UU link and
++//! its ownership service are replaced by a private IPC fixture with Close ACKs.
++use super::*;
++use std::{
++    io::Write,
++    os::unix::{fs::DirBuilderExt, process::CommandExt},
++    path::PathBuf,
++};
++use tokio::{
++    io::{AsyncReadExt, AsyncWriteExt},
++    net::UnixListener,
++};
++
++fn request(script: &str) -> Request {
++    Request {
++        version: 1,
++        target: "synthetic".into(),
++        shell: "auto".into(),
++        timeout_seconds: 3,
++        output_limit: 4096,
++        cwd: None,
++        script: Some(script.into()),
++        argv: None,
++        stdin: false,
++        ssh: None,
++        json: true,
++    }
++}
++
++/// The generated bootstrap runs as an actual local POSIX shell; stdin is the
++/// same chunked payload used over UU, and no script file is created.
++fn local_shell(request: &Request) -> Decoder {
++    let launch = build(request, Shell::Sh, Some(Shell::Sh), "synthetic").unwrap();
++    let command = String::from_utf8(launch.command).unwrap();
++    let mut child = std::process::Command::new("sh")
++        .arg("-c")
++        .arg(command.trim_end_matches('\r'))
++        .stdin(std::process::Stdio::piped())
++        .stdout(std::process::Stdio::piped())
++        .stderr(std::process::Stdio::null())
++        .spawn()
++        .unwrap();
++    child
++        .stdin
++        .take()
++        .unwrap()
++        .write_all(&launch.payload)
++        .unwrap();
++    let output = child.wait_with_output().unwrap();
++    let mut decoder = Decoder::new("synthetic", request.output_limit);
++    for block in output.stdout.chunks(7) {
++        decoder.push(block);
++    }
++    decoder
++}
++
++/// Literal argv must retain spaces, quotes, Unicode and empty arguments rather
++/// than interpreting them as shell syntax; explicit script exit codes survive.
++#[test]
++fn posix_bootstrap_preserves_argv_and_script_exit_status() {
++    let script = request("printf 'hello 世界'; exit 37");
++    let decoded = local_shell(&script);
++    assert_eq!(decoded.code, Some(37));
++    assert_eq!(text(&decoded.output), "hello 世界");
++    let mut argv = request("");
++    argv.script = None;
++    argv.argv = Some(vec![
++        "printf".into(),
++        "%s|%s|%s".into(),
++        "a'b\" c".into(),
++        "".into(),
++        "世界".into(),
++    ]);
++    let decoded = local_shell(&argv);
++    assert_eq!(decoded.code, Some(0));
++    assert_eq!(text(&decoded.output), "a'b\" c||世界");
++}
++
++/// Chunking may split every marker and UTF-8 byte. Prelude echoes never become
++/// command output, and only the wrapper's one separator newline is removed.
++#[test]
++fn framing_handles_every_chunk_boundary_without_leaking_prelude() {
++    let bytes=b"PRIVATE PRELUDE\r\n__UU_EXEC_READY_n__\r\nPRIVATE INPUT ECHO\r\n__UU_EXEC_BEGIN_n__\r\nresult\r\n\r\n__UU_EXEC_END_n__7__\r\nPS> ";
++    for size in 1..=bytes.len() {
++        let mut decoder = Decoder::new("n", 4096);
++        for block in bytes.chunks(size) {
++            decoder.push(block);
++        }
++        assert_eq!(decoder.code, Some(7));
++        assert_eq!(text(&decoder.output), "result\n");
++        assert!(!String::from_utf8_lossy(&decoder.output).contains("PRIVATE"));
++    }
++}
++
++/// The control separator does not consume the user's output budget, while
++/// oversized output remains bounded before any completion marker arrives.
++#[test]
++fn output_limit_accepts_exact_size_and_bounds_unfinished_output() {
++    let mut decoder = Decoder::new("n", 1024);
++    decoder.push(b"__UU_EXEC_READY_n__\n__UU_EXEC_BEGIN_n__\n");
++    decoder.push(&vec![b'x'; 1024]);
++    decoder.push(b"\r\n__UU_EXEC_END_n__0__\n");
++    assert!(!decoder.overflow);
++    assert_eq!(decoder.output.len(), 1024);
++    let mut decoder = Decoder::new("n", 1024);
++    decoder.push(b"__UU_EXEC_READY_n__\n__UU_EXEC_BEGIN_n__\n");
++    decoder.push(&vec![b'x'; 10000]);
++    assert!(decoder.overflow);
++    assert!(decoder.output.len() <= 1024);
++}
++
++/// The bootstrap is constant-sized for long scripts; their encoded contents
++/// travel only after READY and cannot appear in echoed process arguments.
++#[test]
++fn windows_bootstrap_does_not_embed_command_payload_in_arguments() {
++    let request = request(&format!(
++        "Write-Output 'SENTINEL_PRIVATE_SCRIPT'; #{}",
++        "x".repeat(60000)
++    ));
++    let launch = build(
++        &request,
++        Shell::Powershell,
++        Some(Shell::Powershell),
++        "synthetic",
++    )
++    .unwrap();
++    assert!(launch.command.len() < 8191);
++    assert!(!String::from_utf8_lossy(&launch.command).contains("SENTINEL_PRIVATE_SCRIPT"));
++    assert!(launch.payload.len() > 60000);
++    assert_eq!(windows_arg("a b\\"), "\"a b\\\\\"");
++    assert_eq!(windows_arg("a\"b"), "\"a\\\"b\"");
++}
++
++/// One local execution slot uses kernel IPC and a real sh process. The remote
++/// KILL service is simulated by killing only the fixture's own process group.
++async fn execute(script: &str, timeout: u64, limit: usize, cleanup_ack: bool) -> Outcome {
++    struct Directory(PathBuf);
++    impl Drop for Directory {
++        fn drop(&mut self) {
++            let _ = std::fs::remove_dir_all(&self.0);
++        }
++    }
++    let base = if cfg!(target_os = "macos") {
++        Path::new("/private/tmp")
++    } else {
++        Path::new("/tmp")
++    };
++    let directory = Directory(base.join(format!("uu-exec-{}", super::super::super::wire::uuid())));
++    std::fs::DirBuilder::new()
++        .mode(0o700)
++        .create(&directory.0)
++        .unwrap();
++    let path = directory.0.join("tty");
++    let listener = UnixListener::bind(&path).unwrap();
++    let mut request = request(script);
++    request.timeout_seconds = timeout;
++    request.output_limit = limit;
++    let client = tokio::spawn(async move { run(&path, request).await });
++    let (mut socket, _) = listener.accept().await.unwrap();
++    assert!(matches!(
++        terminal_ipc::read(&mut socket).await.unwrap(),
++        Message::OpenExec
++    ));
++    terminal_ipc::write(
++        &mut socket,
++        &Message::ReadyExec {
++            session: 9,
++            owned: Some(9),
++            shell: Some(Shell::Sh),
++        },
++    )
++    .await
++    .unwrap();
++    let Message::Input(command) = terminal_ipc::read(&mut socket).await.unwrap() else {
++        panic!("missing bootstrap")
++    };
++    let command = String::from_utf8(command).unwrap();
++    let mut process = tokio::process::Command::new("sh");
++    process
++        .arg("-c")
++        .arg(format!("exec 2>&1; {}", command.trim_end_matches('\r')))
++        .stdin(std::process::Stdio::piped())
++        .stdout(std::process::Stdio::piped());
++    process.as_std_mut().process_group(0);
++    let mut child = process.spawn().unwrap();
++    struct Group(Option<i32>);
++    impl Drop for Group {
++        fn drop(&mut self) {
++            if let Some(pid) = self.0.take() {
++                unsafe {
++                    libc::kill(-pid, libc::SIGKILL);
++                }
++            }
++        }
++    }
++    let mut group = Group(child.id().map(|id| id as i32));
++    let mut stdin = child.stdin.take().unwrap();
++    let mut stdout = child.stdout.take().unwrap();
++    let mut output = [0; 8192];
++    let mut eof = false;
++    loop {
++        tokio::select! {
++            message=terminal_ipc::read(&mut socket)=>match message.unwrap(){
++                Message::Input(bytes)=>stdin.write_all(&bytes).await.unwrap(),
++                Message::Close=>{
++                    if let Some(pid)=group.0.take(){unsafe{libc::kill(-pid,libc::SIGKILL);}}
++                    let _=child.wait().await;
++                    terminal_ipc::write(&mut socket,&if cleanup_ack{Message::Closed}else{Message::Failure("synthetic cleanup failure".into())}).await.unwrap();
++                    break;
++                },
++                _=>panic!("unexpected execution message"),
++            },
++            bytes=stdout.read(&mut output),if !eof=>{
++                let size=bytes.unwrap();
++                if size==0{eof=true;}else{terminal_ipc::write(&mut socket,&Message::Output(output[..size].to_vec())).await.unwrap();}
++            },
++        }
++    }
++    client.await.unwrap()
++}
++
++/// Remote success is reported only after the scoped cleanup acknowledgement.
++#[tokio::test]
++async fn execution_waits_for_cleanup_and_preserves_nonzero_codes() {
++    let result = execute("printf result; exit 7", 3, 4096, true).await;
++    assert_eq!(result.exit_code, Some(7));
++    assert_eq!(result.status(), 7);
++    assert_eq!(result.output, "result");
++    assert!(result.cleanup_confirmed);
++    let result = execute("printf result", 3, 4096, false).await;
++    assert!(!result.ok);
++    assert!(!result.cleanup_confirmed);
++    assert_eq!(result.error, Some("execution_cleanup_unconfirmed"));
++}
++
++/// Timeout and excessive output both close the same owned session and wait for
++/// its ACK. A timeout must not masquerade as a completed zero-exit command.
++#[tokio::test]
++async fn timeout_and_output_limit_both_clean_the_owned_session() {
++    let result = execute("sleep 30", 1, 4096, true).await;
++    assert!(result.timed_out);
++    assert_eq!(result.status(), 124);
++    assert!(result.cleanup_confirmed);
++    let result = execute("head -c 20000 /dev/zero | tr '\\0' x", 3, 1024, true).await;
++    assert!(result.output_truncated);
++    assert!(result.cleanup_confirmed);
++    assert_eq!(result.error, Some("output_limit_exceeded"));
++}
 diff --git a/src/viewer/tools/lifecycle.rs b/src/viewer/tools/lifecycle.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..94476bee5f6198b0a88f54c53ed7027f37efa1bd
@@ -1554,13 +2611,14 @@ index 0000000000000000000000000000000000000000..94476bee5f6198b0a88f54c53ed7027f
 +    }
 +}
 diff --git a/src/viewer/tools/mod.rs b/src/viewer/tools/mod.rs
-index 3fa50362e2245f13bb05859a441eb27b14fa6579..2b2bff66332d6b43687e56e8c5248b284a316a5d 100644
+index 3fa50362e2245f13bb05859a441eb27b14fa6579..45061062b8ed74f2007602eb6a9014a6d96c3ea3 100644
 --- a/src/viewer/tools/mod.rs
 +++ b/src/viewer/tools/mod.rs
-@@ -1,9 +1,12 @@
+@@ -1,9 +1,13 @@
  //! Tool transports use only this peer's ordered channels; payloads are never logged.
  pub mod terminal;
 +pub mod lifecycle;
++pub mod execution;
 +pub mod recovery;
  pub mod files;
  pub mod portmap;
@@ -2745,10 +3803,10 @@ index 0000000000000000000000000000000000000000..b02e0078316b2be497920b5cd9d8b70f
 +}
 diff --git a/src/viewer/tools/ssh.rs b/src/viewer/tools/ssh.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b56505d818da037d62e69ecbd3d217f7b48b5742
+index 0000000000000000000000000000000000000000..68885f073c27ecd0e006fb77ff92981bdceb3993
 --- /dev/null
 +++ b/src/viewer/tools/ssh.rs
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,379 @@
 +//! Auto-SSH observes terminal output only until the PowerShell prompt appears.
 +//! It sends input through the existing Rust client: no nested PTY or output log.
 +use serde::Deserialize;
@@ -2803,7 +3861,7 @@ index 0000000000000000000000000000000000000000..b56505d818da037d62e69ecbd3d217f7
 +        Ok(target)
 +    }
 +
-+    fn validate(&self) -> Result<(), String> {
++    pub(super) fn validate(&self) -> Result<(), String> {
 +        let atom = |value: &str, ipv6: bool| {
 +            !value.is_empty()
 +                && !value.starts_with('-')
@@ -2830,6 +3888,26 @@ index 0000000000000000000000000000000000000000..b56505d818da037d62e69ecbd3d217f7
 +        format!("{}@{}", self.ssh_user, self.ssh_host)
 +    }
 +
++    /// Run a noninteractive command from the configured gateway; authentication
++    /// and trusted host keys remain on that gateway, never on the controller.
++    pub(super) fn execution_arguments(&self, command: &str) -> Result<Vec<String>, String> {
++        self.validate()?;
++        Ok(vec![
++            "-tt".into(),
++            "-o".into(),
++            "BatchMode=yes".into(),
++            "-o".into(),
++            "StrictHostKeyChecking=yes".into(),
++            "-o".into(),
++            "ConnectTimeout=8".into(),
++            "-p".into(),
++            self.ssh_port.to_string(),
++            "--".into(),
++            self.address(),
++            command.into(),
++        ])
++    }
++
 +    fn command(&self, check: bool) -> Vec<u8> {
 +        let ssh = format!(
 +            "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 -p {}",
@@ -2850,7 +3928,7 @@ index 0000000000000000000000000000000000000000..b56505d818da037d62e69ecbd3d217f7
 +}
 +
 +#[derive(Default)]
-+enum Escape {
++pub(super) enum Escape {
 +    #[default]
 +    Text,
 +
@@ -2866,7 +3944,7 @@ index 0000000000000000000000000000000000000000..b56505d818da037d62e69ecbd3d217f7
 +/// Streaming ANSI removal handles control sequences split across IPC packets.
 +/// Payloads are inspected in memory only and never included in diagnostics.
 +impl Escape {
-+    fn text(&mut self, byte: u8) -> bool {
++    pub(super) fn text(&mut self, byte: u8) -> bool {
 +        match self {
 +            Self::Text if byte == 27 => *self = Self::Start,
 +            Self::Text => return true,
@@ -3172,10 +4250,10 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..9ea9b3570eec4e47f672fd163ea215a5
  }
  
 diff --git a/src/viewer/tools/terminal_ipc.rs b/src/viewer/tools/terminal_ipc.rs
-index addf567fdd4aa99a4992025e14d3016222a0be34..be2e7e112461d93c31b9bad7942c828138e0a501 100644
+index addf567fdd4aa99a4992025e14d3016222a0be34..c31438cd9b3d97006766b1c0eb540f0e0841653b 100644
 --- a/src/viewer/tools/terminal_ipc.rs
 +++ b/src/viewer/tools/terminal_ipc.rs
-@@ -1,59 +1,444 @@
+@@ -1,59 +1,461 @@
 -//! Local TTY clients share the list process's Terminal; no cloud credentials cross IPC.
 -use super::{terminal::{Terminal,Event},cli};
 -use std::{path::{Path,PathBuf},sync::Arc};
@@ -3200,7 +4278,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..be2e7e112461d93c31b9bad7942c8281
 -impl Drop for Server {fn drop(&mut self){let _=std::fs::remove_file(&self.path);let _=std::fs::remove_dir(&self.dir);}}
 +//! Local TTY clients share one terminal transport; no cloud credentials cross IPC.
 +use super::{
-+    cli, lifecycle, ssh,
++    cli, execution, lifecycle, ssh,
 +    terminal::{Event, Terminal},
 +};
 +use serde::{Deserialize, Serialize};
@@ -3218,7 +4296,16 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..be2e7e112461d93c31b9bad7942c8281
 +const MAX: usize = 4 * 1024 * 1024 + 1024;
 +
 +#[derive(Serialize, Deserialize)]
-+enum Message {
++pub(super) enum Message {
++    OpenExec,
++
++    ReadyExec {
++        session:u32,
++
++        owned:Option<u32>,
++
++        shell:Option<execution::Shell>,
++    },
 +    Open {
 +        session: Option<u32>,
 +
@@ -3283,7 +4370,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..be2e7e112461d93c31b9bad7942c8281
 +    Failure(String),
 +}
 +
-+async fn read(r: &mut (impl AsyncRead + Unpin)) -> Result<Message, String> {
++pub(super) async fn read(r: &mut (impl AsyncRead + Unpin)) -> Result<Message, String> {
 +    let n = r.read_u32().await.map_err(|_| "Local terminal closed")? as usize;
 +    if n > MAX {
 +        return Err("Local terminal frame limit".into());
@@ -3295,7 +4382,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..be2e7e112461d93c31b9bad7942c8281
 +    serde_json::from_slice(&b).map_err(|_| "Invalid local terminal frame".into())
 +}
 +
-+async fn write(w: &mut (impl AsyncWrite + Unpin), m: &Message) -> Result<(), String> {
++pub(super) async fn write(w: &mut (impl AsyncWrite + Unpin), m: &Message) -> Result<(), String> {
 +    let b = serde_json::to_vec(m).map_err(|_| "Invalid local terminal frame")?;
 +    if b.len() > MAX {
 +        return Err("Local terminal frame limit".into());
@@ -3603,6 +4690,8 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..be2e7e112461d93c31b9bad7942c8281
 +        }
 +        _ => {}
 +    }
++    let is_execution=matches!(first,Message::OpenExec);
++    let first=if is_execution{Message::Open{session:None,cols:160,rows:40}}else{first};
 +    let Message::Open {
 +        session,
 +        cols,
@@ -3665,12 +4754,18 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..be2e7e112461d93c31b9bad7942c8281
      let result=async{
 -        write(&mut socket,&Message::Ready(id)).await?;
 -        let(mut r,mut w)=tokio::io::split(socket);let(tx,mut commands)=mpsc::channel(32);
-+        write(&mut w,&if registry.is_some(){Message::ReadyScoped{session:id,owned:cleanup.owned()}}else{Message::Ready(id)}).await?;
++        let ready=if is_execution {
++            let owned=cleanup.owned();
++            let rows=t.list_sessions().await?;
++            let shell=rows.iter().find(|row|row["session_id"].as_u64()==owned.map(u64::from)).and_then(|row|execution::Shell::detect(&row["shell"]));
++            Message::ReadyExec{session:id,owned,shell}
++        } else if registry.is_some(){Message::ReadyScoped{session:id,owned:cleanup.owned()}}else{Message::Ready(id)};
++        write(&mut w,&ready).await?;
 +        let(tx,mut commands)=mpsc::channel(32);
          let _reader=super::Abort(tokio::spawn(async move{loop{
              let message=read(&mut r).await;let failed=message.is_err();
              if tx.send(message).await.is_err() || failed{break}
-@@ -71,82 +456,980 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
+@@ -71,82 +473,980 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
              },
          }}Ok(())
      }.await;
@@ -5006,7 +6101,7 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..c5e69bf65e2268bdbf9dbb69d4dc49ed
 +    assert!(out.recv().await.is_none(),"the local detach key must not be sent as STDIN");
 +}
 diff --git a/src/viewer_main.rs b/src/viewer_main.rs
-index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..e219bcc7eaad3c5bdae84b75d66f742bc1274285 100644
+index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..a876cd200c1e9147c6714dcf42c23f1d39fe2835 100644
 --- a/src/viewer_main.rs
 +++ b/src/viewer_main.rs
 @@ -15,7 +15,7 @@ use viewer::clipboard;
@@ -5018,14 +6113,14 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..e219bcc7eaad3c5bdae84b75d66f742b
  const DEFAULT_SHAPE:&str=r#"{"capture_type":1,"platform":3,"client_version":"4.42.0","width":1920,"height":1080,"fps":60,"chroma":1,
   "decoders":[{"fps":60,"codec":1,"width":3840,"height":2160,"chroma":1}],"display_modes":[[1920,1080,60]],
   "displays":[{"id":1,"fps":60,"type":0,"hdr":0}],
-@@ -26,10 +26,50 @@ async fn main() {
+@@ -26,12 +26,59 @@ async fn main() {
      // Do not inherit broad RUST_LOG filters that could expose third-party wire diagnostics.
      let args:Vec<String>=std::env::args().skip(1).collect();
      // The terminal tool owns the TTY: diagnostics would interleave with the remote shell's screen.
 -    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"terminal"|"terminal-local")){log::LevelFilter::Off}else{log::LevelFilter::Info};
 -    env_logger::Builder::new().filter_level(log::LevelFilter::Off).filter_module("uuremote_viewer",level).init();
 -    match run(&args).await {Ok(())=>{},Err(error)=>{eprintln!("{error}");std::process::exit(2)}}
-+    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"terminal"|"terminal-local"|"terminal-ssh-local"|"terminal-route-local"|"device-list-json"|"terminal-list"|"terminal-kill"|"terminal-server")){log::LevelFilter::Off}else{log::LevelFilter::Info};
++    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"terminal-exec-local"|"terminal"|"terminal-local"|"terminal-ssh-local"|"terminal-route-local"|"device-list-json"|"terminal-list"|"terminal-kill"|"terminal-server")){log::LevelFilter::Off}else{log::LevelFilter::Info};
 +    let mut logger=env_logger::Builder::new();
 +    logger.filter_level(log::LevelFilter::Off).filter_module("uuremote_viewer",level);
 +    // Opt-in terminal diagnostics use an explicit module allowlist. Never enable
@@ -5071,8 +6166,17 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..e219bcc7eaad3c5bdae84b75d66f742b
 +
  async fn run(args:&[String])->Result<(),String> {
      match args.first().map(String::as_str) {
++        Some("terminal-exec-local") if args.len()==2=>{
++            let request=viewer::tools::execution::Request::load()?;
++            let json=request.json;
++            let result=viewer::tools::execution::run(std::path::Path::new(&args[1]),request).await;
++            result.print(json);
++            std::process::exit(result.status());
++        },
          None|Some("--help"|"help")=>{println!("{HELP}");Ok(())},
-@@ -39,6 +79,30 @@ async fn run(args:&[String])->Result<(),String> {
+         Some("login") if args.len()==1 || (args.len()==2 && args[1]=="--no-gui")=> {
+             let executable=std::env::current_exe().map_err(|_|"Cannot locate companion login binary")?.with_file_name("uuremote-server");
+@@ -39,6 +86,30 @@ async fn run(args:&[String])->Result<(),String> {
          }
          #[cfg(uu_gtk)]
          Some("ui") if args.len()==1=> viewer::ui::run(credentials).await,
@@ -5103,7 +6207,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..e219bcc7eaad3c5bdae84b75d66f742b
          Some("devices-shape") if args.len()==2=> {
              let method=match args[1].as_str(){"GET"=>reqwest::Method::GET,"POST"=>reqwest::Method::POST,_=>return Err("Device list method must be GET or POST".into())};
              println!("{}",api()?.devices_shape(method).await.map_err(|e|e.to_string())?);
-@@ -63,11 +127,18 @@ async fn run(args:&[String])->Result<(),String> {
+@@ -63,11 +134,18 @@ async fn run(args:&[String])->Result<(),String> {
          }
          Some("power")=>power_command(args).await,
          Some("type")=>type_command(args).await,
@@ -5123,7 +6227,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..e219bcc7eaad3c5bdae84b75d66f742b
          Some("assist") if args.len()==2=> {
              let code=viewer::assist::read_code(std::io::stdin().lock())?;
              desktop_command(&["connect".into(),args[1].clone(),"false".into(),"-".into(),"echo".into(),"legacy".into()],Some(code)).await.map_err(|e|crate::tr!("协助连接失败：{e}","Assistance connection failed: {e}"))
-@@ -218,7 +289,7 @@ mod cli_tests {
+@@ -218,7 +296,7 @@ mod cli_tests {
      use super::*;
      #[tokio::test]
      async fn invalid_commands_never_fall_through_to_login_or_host_service() {
@@ -5132,7 +6236,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..e219bcc7eaad3c5bdae84b75d66f742b
              assert!(run(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).await.is_err());
          }
      }
-@@ -256,9 +327,33 @@ mod cli_tests {
+@@ -256,9 +334,33 @@ mod cli_tests {
      }
  }
  
@@ -5167,7 +6271,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..e219bcc7eaad3c5bdae84b75d66f742b
      #[cfg(not(uu_gtk))] if args[0].ends_with("-ui"){return Err("Tool windows require the GTK build".into())}
      let ports=if args[0]=="portmap"{Some((args[2].parse::<u16>().map_err(|_|"Invalid local port")?,args[4].parse::<u16>().map_err(|_|"Invalid target port")?))}else{None};
      if ports.is_some_and(|(_,port)|port==0) || (args[0]=="portmap" && args[3].trim().is_empty()){return Err("Invalid forwarding target".into())}
-@@ -266,27 +361,95 @@ async fn tool_command(args:&[String])->Result<(),String>{
+@@ -266,27 +368,95 @@ async fn tool_command(args:&[String])->Result<(),String>{
      shape.capture_type=capture;shape.feature_flag.clear();
      if capture!=5{shape.decoders.clear();shape.display_modes.clear();shape.displays.clear();shape.codecs.clear();}
      let creds=credentials()?;let api=Api::new(auth::UUAuthClient::new(creds.clone()),auth::BASE_URL);

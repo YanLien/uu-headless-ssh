@@ -44,6 +44,25 @@ uu connect DEVICE_ID
 
 设备需在线并提供 UU 终端服务。Windows 通常进入 PowerShell。Linux 需运行支持 UU 终端协议的被控端，例如本项目上游的非官方 Linux 被控端；连接后使用其默认 Shell。直接 Linux 链路尚未在用户设备上验证。
 
+## 无本地终端的命令执行
+
+Codex、脚本和 CI 可以使用 `exec`，本机不需要分配 PTY，也不操作屏幕：
+
+```sh
+uu exec windows --command 'Get-Date' --json
+uu exec windows --timeout 30 -- cmd /d /c ver
+printf 'uname -s; exit 7\n' | uu exec linux --stdin --json
+uu exec linux-via-windows --command 'id -un' --json
+```
+
+`-- PROGRAM ARGS...` 保留各参数，`--command SCRIPT` 使用目标 Shell，`--stdin` 从管道读取脚本（默认输入方式）。交互终端中请显式传 `--command`。可用 `--cwd PATH` 设置工作目录；Shell 默认从远端识别，必要时指定 `--shell sh|powershell|pwsh|cmd`。经 Windows 的 SSH 路线在 Windows 发起 SSH，目标脚本使用 POSIX Shell。
+
+默认超时 60 秒，`--timeout` 范围为 1–86400 秒。远端正常完成时保留 0–255 退出码，超时为 124，收到 SIGINT / SIGTERM / SIGHUP 后取消为 130。只有会话清理确认后才返回成功；清理未确认时退出 1，并在 JSON 中标记 `cleanup_confirmed:false`。创建前失败的 `exit_code` 为 `null`。
+
+输出是终端协议合并流，不能分开 stdout / stderr。JSON 返回 `output`、原始 `terminal_output_base64`、`exit_code`、`timed_out`、`cancelled`、`output_truncated`、`cleanup_confirmed` 和本次 `session_id`。默认输出上限 1 MiB，可用 `--output-limit` 设置 1 KiB–16 MiB；超过上限取消并清理。Windows 的终端格式控制可能影响文本排版，不把它当作逐字节 stdout 管道。
+
+管道脚本最多 64 KiB（UTF-8），参数内脚本 / argv 总计最多 16 KiB，较大脚本请用 `--stdin`。脚本和中间编码仅在内存与终端协议中传递，不另存脚本文件。每次执行创建自己的临时会话，完成、超时或取消均等待远端清理；已有附件会话受到原来的保护。
+
 ## 保存目标别名
 
 复制模板并填写设备 ID：

@@ -6,7 +6,7 @@ mod config;
 mod platform;
 mod process;
 
-use cli::{Action, CleanupMode, Options};
+use cli::{Action, CleanupMode, ExecInput, Options};
 use config::{Config, Connection};
 use serde_json::{json, Value};
 use std::{
@@ -127,6 +127,11 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
         return targets(&config, options.json);
     }
     let route = connection(&config, &options)?;
+    if matches!(&options.action,Action::Exec(exec) if exec.input==ExecInput::Stdin)
+        && unsafe { libc::isatty(0) } == 1
+    {
+        return Err("请通过 --command、-- PROGRAM 或管道提供执行内容 / Provide --command, -- PROGRAM or a piped script".into());
+    }
     if let Action::Cleanup(mode @ (CleanupMode::List | CleanupMode::Forget(_))) = &options.action {
         let mut command = Command::new(root.join("bin/uuremote-viewer"));
         command
@@ -173,6 +178,28 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
     let mut inherited_route = None;
     let check = matches!(options.action, Action::Check | Action::LegacySsh(true));
     match options.action {
+        Action::Exec(exec) => {
+            let (script, argv, stdin) = match exec.input {
+                ExecInput::Stdin => (None, None, true),
+                ExecInput::Command(script) => (Some(script), None, false),
+                ExecInput::Argv(argv) => (None, Some(argv), false),
+            };
+            let request = json!({"version":1,"target":route.name,"shell":exec.shell,
+                "timeout_seconds":exec.timeout,"output_limit":exec.output_limit,"cwd":exec.cwd,
+                "script":script,"argv":argv,"stdin":stdin,"ssh":route.backend_route(),"json":options.json});
+            let payload =
+                serde_json::to_string(&request).map_err(|_| "Cannot encode execution request")?;
+            if payload.len() > 120000 {
+                return Err(
+                    "执行请求过大，请使用 --stdin / Execution request is too large; use --stdin"
+                        .into(),
+                );
+            }
+            command
+                .arg("terminal-exec-local")
+                .arg(&socket)
+                .env("UU_EXEC_REQUEST", payload);
+        }
         Action::Sessions => {
             let reply = broker::request(&socket, &json!("List"), Duration::from_secs(40))?;
             let rows = reply["Sessions"]
@@ -250,7 +277,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args.iter().any(|arg| arg == "--help") || args.as_slice() == ["help"] {
+    if args.is_empty() || cli::wants_help(&args) || args.as_slice() == ["help"] {
         println!("{}", cli::HELP);
         return;
     }
@@ -259,6 +286,8 @@ fn main() {
         return;
     }
     let result = cli::parse(&args).and_then(|options| {
+        let exec_json=options.json&&matches!(options.action,Action::Exec(_));
+        let exec_target=options.target.clone();
         let check = matches!(options.action, Action::Check | Action::LegacySsh(true));
         let result = (|| {
             let executable = std::env::current_exe()
@@ -275,7 +304,12 @@ fn main() {
                 .unwrap_or_else(|| root.join("config.json"));
             run(root, &config, options)
         })();
-        if check {
+        if exec_json {
+            if let Err(error)=&result {
+                println!("{}",json!({"ok":false,"target":exec_target,"exit_code":null,"output":"", "output_kind":"merged_terminal",
+                    "timed_out":false,"cancelled":false,"cleanup_confirmed":null,"error":error}));
+            }
+        }else if check {
             if let Err(error) = &result {
                 println!("{}", json!({"ok":false,"error":error}));
             }

@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 
 pub const HELP: &str = "uu — 通过 UU 连接远端终端 / Remote terminals over UU\n\n\
+  uu exec [TARGET] [OPTIONS] -- PROGRAM [ARGS...]  非交互执行 / Execute without a local TTY\n\
+    --command SCRIPT | --stdin, --shell auto|sh|powershell|pwsh|cmd, --timeout SECONDS, --json\n\
   uu devices [--json]                 查看 UU 设备 / Discover UU devices\n\
   uu targets [--json]                 查看命名目标 / Show configured destinations\n\
   uu connect [TARGET]                 连接目标终端 / Connect to a target\n\
@@ -39,8 +41,32 @@ pub enum Action {
 
     Cleanup(CleanupMode),
 
+    Exec(ExecOptions),
+
     /// Compatibility only: select the old Linux-through-Windows destination.
     LegacySsh(bool),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ExecInput {
+    Stdin,
+
+    Command(String),
+
+    Argv(Vec<String>),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ExecOptions {
+    pub input: ExecInput,
+
+    pub shell: String,
+
+    pub timeout: u64,
+
+    pub output_limit: usize,
+
+    pub cwd: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -76,6 +102,17 @@ fn session(value: &str) -> Result<u32, String> {
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
+    let mut first = 0;
+    while first < args.len() {
+        match args[first].as_str() {
+            "--config" | "--device" => first += 2,
+            "--json" => first += 1,
+            _ => break,
+        }
+    }
+    if args.get(first).is_some_and(|word| word == "exec") {
+        return parse_exec(args, first);
+    }
     let mut words = Vec::new();
     let (mut config, mut device, mut json) = (None, None, false);
     let mut index = 0;
@@ -178,6 +215,126 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     })
 }
 
+/// Values and the literal tail after `--` are not local help requests.
+pub fn wants_help(args: &[String]) -> bool {
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--" => return false,
+            "--help" => return true,
+            "--config" | "--device" | "--command" | "--shell" | "--timeout" | "--output-limit"
+            | "--cwd" | "--forget" => index += 2,
+            _ => index += 1,
+        }
+    }
+    false
+}
+
+/// Exec owns its options and the literal argv after `--`; command arguments
+/// named --help/--config must never be reinterpreted as local global options.
+fn parse_exec(args: &[String], command_index: usize) -> Result<Options, String> {
+    let mut options = Options {
+        action: Action::Exec(ExecOptions {
+            input: ExecInput::Stdin,
+            shell: "auto".into(),
+            timeout: 60,
+            output_limit: 1024 * 1024,
+            cwd: None,
+        }),
+        target: None,
+        config: None,
+        json: false,
+        legacy_device: None,
+        legacy_terminal: false,
+    };
+    let mut shell = None;
+    let mut timeout = None;
+    let mut limit = None;
+    let mut cwd = None;
+    let mut input = None;
+    let mut index = 0;
+    while index < args.len() {
+        if index == command_index {
+            index += 1;
+            continue;
+        }
+        let word = &args[index];
+        if word == "--" {
+            if input.is_some() || index + 1 == args.len() {
+                return Err(HELP.into());
+            }
+            input = Some(ExecInput::Argv(args[index + 1..].to_vec()));
+            break;
+        }
+        match word.as_str() {
+            "--json" => {
+                if options.json {
+                    return Err(HELP.into());
+                }
+                options.json = true;
+            }
+            "--stdin" => {
+                if input.replace(ExecInput::Stdin).is_some() {
+                    return Err(HELP.into());
+                }
+            }
+            "--config" | "--command" | "--shell" | "--timeout" | "--output-limit" | "--cwd" => {
+                index += 1;
+                let value = args.get(index).ok_or(HELP)?.clone();
+                let duplicate = match word.as_str() {
+                    "--config" => options.config.replace(PathBuf::from(value)).is_some(),
+                    "--command" => input.replace(ExecInput::Command(value)).is_some(),
+                    "--shell" => shell.replace(value).is_some(),
+                    "--timeout" => timeout.replace(value).is_some(),
+                    "--output-limit" => limit.replace(value).is_some(),
+                    "--cwd" => cwd.replace(value).is_some(),
+                    _ => unreachable!(),
+                };
+                if duplicate {
+                    return Err(HELP.into());
+                }
+            }
+            value if !value.starts_with('-') && options.target.is_none() => {
+                options.target = Some(value.into())
+            }
+            _ => return Err(HELP.into()),
+        }
+        index += 1;
+    }
+    let shell = shell.unwrap_or_else(|| "auto".into());
+    if !["auto", "sh", "powershell", "pwsh", "cmd"].contains(&shell.as_str()) {
+        return Err("执行 Shell 类型无效 / Invalid execution shell".into());
+    }
+    let timeout = timeout
+        .map_or(Ok(60), |value| value.parse::<u64>())
+        .map_err(|_| "执行超时无效 / Invalid execution timeout")?;
+    let output_limit = limit
+        .map_or(Ok(1024 * 1024), |value| value.parse::<usize>())
+        .map_err(|_| "输出上限无效 / Invalid output limit")?;
+    if !(1..=86400).contains(&timeout) || !(1024..=16 * 1024 * 1024).contains(&output_limit) {
+        return Err("超时或输出上限超出范围 / Timeout or output limit is out of range".into());
+    }
+    let input = input.unwrap_or(ExecInput::Stdin);
+    let bytes = match &input {
+        ExecInput::Stdin => 0,
+        ExecInput::Command(value) => value.len(),
+        ExecInput::Argv(values) => values.iter().map(String::len).sum(),
+    };
+    if bytes > 16384 {
+        return Err(
+            "参数中的脚本过大，请使用 --stdin / Script arguments are too large; use --stdin".into(),
+        );
+    }
+    options.action = Action::Exec(ExecOptions {
+        input,
+        shell,
+        timeout,
+        output_limit,
+        cwd,
+    });
+    Ok(options)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,5 +399,72 @@ mod tests {
                 .action,
             Action::Cleanup(CleanupMode::Forget(record.into()))
         );
+    }
+
+    /// Program arguments after `--` are literal, even when they look like the
+    /// launcher's global flags. Script values also retain --help verbatim.
+    #[test]
+    fn exec_preserves_literal_argv_and_script_values() {
+        let words = [
+            "--config",
+            "route.json",
+            "exec",
+            "pc",
+            "--json",
+            "--timeout",
+            "9",
+            "--",
+            "program",
+            "--help",
+            "--config",
+            "literal",
+        ]
+        .map(str::to_owned);
+        assert!(!wants_help(&words));
+        let options = parse(&words).unwrap();
+        assert_eq!(options.target.as_deref(), Some("pc"));
+        assert!(options.json);
+        let Action::Exec(exec) = options.action else {
+            panic!("missing exec action")
+        };
+        assert_eq!(exec.timeout, 9);
+        assert_eq!(
+            exec.input,
+            ExecInput::Argv(vec![
+                "program".into(),
+                "--help".into(),
+                "--config".into(),
+                "literal".into()
+            ])
+        );
+        let words = ["exec", "pc", "--command", "--help"].map(str::to_owned);
+        assert!(!wants_help(&words));
+        let Action::Exec(exec) = parse(&words).unwrap().action else {
+            panic!()
+        };
+        assert_eq!(exec.input, ExecInput::Command("--help".into()));
+        assert!(wants_help(&["exec", "--help"].map(str::to_owned)));
+    }
+
+    /// Defaults select piped input, with bounded execution/output; ambiguous
+    /// input sources and invalid limits fail before any UU operation.
+    #[test]
+    fn exec_rejects_ambiguous_sources_and_unbounded_options() {
+        let Action::Exec(exec) = parse(&["exec", "pc"].map(str::to_owned)).unwrap().action else {
+            panic!()
+        };
+        assert_eq!(exec.input, ExecInput::Stdin);
+        assert_eq!(exec.timeout, 60);
+        for args in [
+            vec!["exec", "pc", "--timeout", "0"],
+            vec!["exec", "pc", "--timeout", "86401"],
+            vec!["exec", "pc", "--command", "x", "--stdin"],
+            vec!["exec", "pc", "--shell", "unsupported"],
+            vec!["exec", "pc", "--"],
+            vec!["exec", "pc", "--output-limit", "0"],
+            vec!["exec", "pc", "--command", "x", "--", "program"],
+        ] {
+            assert!(parse(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_err());
+        }
     }
 }

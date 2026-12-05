@@ -80,7 +80,8 @@ impl Login {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            // Nonblocking open lets us reject a FIFO before waiting for a writer.
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)
             .map_err(|_| "无法读取本机 UU 登录文件 / Cannot read the local UU login file")?;
         let metadata = file
@@ -272,6 +273,24 @@ mod tests {
         symlink(&path, &link).unwrap();
         assert!(Login::private_file(link.clone()).is_err());
         assert!(link.is_symlink());
+    }
+
+    /// A login path that is a FIFO must fail promptly without needing a writer;
+    /// bound the assertion so this regression cannot hang the entire test run.
+    #[test]
+    fn non_regular_login_path_never_blocks_discovery() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt, sync::mpsc, time::Duration};
+        let fixture = Fixture::new();
+        let fifo = fixture.0.join("login.pipe");
+        let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = send.send(Login::private_file(fifo).is_err());
+        });
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)), Ok(true));
+        worker.join().unwrap();
     }
 
     /// Invalid input remains redacted, even when a secret occupies the wrong

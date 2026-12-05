@@ -174,7 +174,7 @@ python3 scripts/build.py --target x86_64-unknown-linux-gnu
 
 2026-11-14 的迁移前版本验证过 Windows 多终端隔离和经 Windows SSH 的真实链路。2026-12-05 新设备查询已实际读取到账号设备；命名目标、继承描述符、会话管理与主动断开使用本地模拟和真实本地 socket / PTY 验证。历史实机结果不作为新版本全部路线已实测的证明。
 
-当前 macOS 本地验证共 248 项通过：216 项协议 viewer 测试、15 项原生入口测试、17 项构建与命令集成测试；原生入口通过 Clippy 检查。另有一个只供子进程测试调用的夹具按设计不单独执行。x86_64 Linux release 已交叉构建；Linux 运行测试见仓库的 [Controller checks](https://github.com/YanLien/uu-headless-ssh/actions/workflows/controllers.yml)，全部使用合成凭据和本地模拟服务，不证明真实 Linux 设备间链路已验证。
+当前 macOS 本地验证共 249 项通过：216 项协议 viewer 测试、16 项原生入口测试、17 项构建与命令集成测试；原生入口通过 Clippy 检查。另有一个只供子进程测试调用的夹具按设计不单独执行。x86_64 Linux release 已交叉构建；Linux 运行测试见仓库的 [Controller checks](https://github.com/YanLien/uu-headless-ssh/actions/workflows/controllers.yml)，全部使用合成凭据和本地模拟服务，不证明真实 Linux 设备间链路已验证。
 
 ```sh
 cargo test --locked --target-dir .build/native

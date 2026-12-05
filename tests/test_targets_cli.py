@@ -10,12 +10,13 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 import uuid
 
-from test_native_terminal import read_frame, write_frame
+from test_native_terminal import LOCAL_TMP, read_frame, write_frame
 
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = ROOT / "bin/uu-headless"
@@ -26,7 +27,7 @@ class Endpoint:
 
     def __init__(self):
         self.device = uuid.uuid4().hex[:16]
-        directory = Path("/private/tmp") / f"uu-headless-{os.geteuid()}"
+        directory = Path(LOCAL_TMP) / f"uu-headless-{os.geteuid()}"
         directory.mkdir(mode=0o700, exist_ok=True)
         self.path = directory / (hashlib.sha256(self.device.encode()).hexdigest()[:20] + ".sock")
         self.lock_path = self.path.with_suffix(".lock")
@@ -94,7 +95,7 @@ class TargetCliTests(unittest.TestCase):
 
     def test_symlink_entry_resolves_its_installed_configuration(self):
         """Installing the short command elsewhere must not change the config root."""
-        with tempfile.TemporaryDirectory(prefix="uu-target-", dir="/private/tmp") as temporary:
+        with tempfile.TemporaryDirectory(prefix="uu-target-", dir=LOCAL_TMP) as temporary:
             root = Path(temporary)
             (root / "app/bin").mkdir(parents=True)
             installed = root / "app/bin/uu-headless"
@@ -109,7 +110,7 @@ class TargetCliTests(unittest.TestCase):
 
     def test_named_gateway_route_reaches_backend_over_inherited_descriptor(self):
         """Resolve the UU gateway and verify the full Close/Closed check sequence."""
-        with Endpoint() as endpoint, tempfile.TemporaryDirectory(prefix="uu-target-", dir="/private/tmp") as temporary:
+        with Endpoint() as endpoint, tempfile.TemporaryDirectory(prefix="uu-target-", dir=LOCAL_TMP) as temporary:
             config = Path(temporary) / "config.json"
             config.write_text(json.dumps({"version": 2, "default": "pc", "targets": {
                 "pc": {"device_id": endpoint.device},
@@ -124,7 +125,7 @@ class TargetCliTests(unittest.TestCase):
 
     def test_direct_target_check_does_not_open_a_remote_shell(self):
         """The terminal-service probe lists metadata; it never sends Open."""
-        with Endpoint() as endpoint, tempfile.TemporaryDirectory(prefix="uu-target-", dir="/private/tmp") as temporary:
+        with Endpoint() as endpoint, tempfile.TemporaryDirectory(prefix="uu-target-", dir=LOCAL_TMP) as temporary:
             config = Path(temporary) / "config.json"
             config.write_text(json.dumps({"version": 2, "default": "pc", "targets": {
                 "pc": {"device_id": endpoint.device}}}))
@@ -136,7 +137,7 @@ class TargetCliTests(unittest.TestCase):
 
     def test_explicit_device_id_is_usable_with_invalid_alias_configuration(self):
         """A discovered UU ID can be used without setting up aliases first."""
-        with Endpoint() as endpoint, tempfile.TemporaryDirectory(prefix="uu-target-", dir="/private/tmp") as temporary:
+        with Endpoint() as endpoint, tempfile.TemporaryDirectory(prefix="uu-target-", dir=LOCAL_TMP) as temporary:
             config = Path(temporary) / "config.json"
             config.write_text("invalid alias configuration")
             result = self.run_cli("check", endpoint.device, "--config", str(config))
@@ -145,7 +146,7 @@ class TargetCliTests(unittest.TestCase):
 
     def test_unconfigured_direct_linux_does_not_fall_back_to_windows_ssh(self):
         """Old flat config exposes its jump route under an explicit legacy name."""
-        with Endpoint() as endpoint, tempfile.TemporaryDirectory(prefix="uu-target-", dir="/private/tmp") as temporary:
+        with Endpoint() as endpoint, tempfile.TemporaryDirectory(prefix="uu-target-", dir=LOCAL_TMP) as temporary:
             config = Path(temporary) / "config.json"
             config.write_text(json.dumps({"uu_device_id": endpoint.device, "ssh_host": "192.0.2.10",
                                           "ssh_user": "test", "ssh_port": 22}))
@@ -166,9 +167,9 @@ class TargetCliTests(unittest.TestCase):
         """An already stopped connection is a no-op, not a fresh UU connection."""
         device = uuid.uuid4().hex[:16]
         key = hashlib.sha256(device.encode()).hexdigest()[:20]
-        lock = Path("/private/tmp") / f"uu-headless-{os.geteuid()}" / (key + ".lock")
+        lock = Path(LOCAL_TMP) / f"uu-headless-{os.geteuid()}" / (key + ".lock")
         try:
-            with tempfile.TemporaryDirectory(prefix="uu-stop-", dir="/private/tmp") as temporary:
+            with tempfile.TemporaryDirectory(prefix="uu-stop-", dir=LOCAL_TMP) as temporary:
                 root = Path(temporary)
                 (root / "bin").mkdir()
                 executable = root / "bin/uu-headless"
@@ -183,17 +184,30 @@ class TargetCliTests(unittest.TestCase):
             lock.unlink(missing_ok=True)
 
     def test_device_discovery_ignores_connection_config_and_uses_readonly_mode(self):
-        """A fake login helper accepts only discovery, never any connect mode."""
-        with tempfile.TemporaryDirectory(prefix="uu-discovery-", dir="/private/tmp") as temporary:
+        """The platform login source launches discovery only; all account data is synthetic."""
+        with tempfile.TemporaryDirectory(prefix="uu-discovery-", dir=LOCAL_TMP) as temporary:
             root = Path(temporary)
             (root / "bin").mkdir()
             installed = root / "bin/uu-headless"
             shutil.copy2(FRONTEND, installed)
             (root / "config.json").write_text("invalid routing configuration")
-            helper = root / "bin/uu-headless-login"
-            helper.write_text('#!/usr/bin/python3\nimport json,sys\nassert sys.argv[2:] == ["device-list-json"]\nprint(json.dumps([{"id":"a"*16,"name":"PC","online":True}]))\n')
+            environment = os.environ.copy()
+            environment.pop("UU_HEADLESS_AUTH_CONFIG", None)
+            if sys.platform == "darwin":
+                helper = root / "bin/uu-headless-login"
+                arguments = "sys.argv[2:]"
+            else:
+                helper = root / "bin/uuremote-viewer"
+                arguments = "sys.argv[1:]"
+                auth = root / "auth.json"
+                auth.write_text(json.dumps(dict(user_id="synthetic", device_id="a" * 16,
+                                                client_id="synthetic", token="synthetic", csrf="synthetic")))
+                auth.chmod(0o600)
+                environment["UU_HEADLESS_AUTH_CONFIG"] = str(auth)
+            helper.write_text('#!/usr/bin/python3\nimport json,sys\nassert ' + arguments + ' == ["device-list-json"]\nprint(json.dumps([{"id":"a"*16,"name":"PC","online":True}]))\n')
             helper.chmod(0o700)
-            result = subprocess.run([str(installed), "devices", "--json"], capture_output=True, text=True, timeout=5)
+            result = subprocess.run([str(installed), "devices", "--json"], env=environment,
+                                    capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout)[0]["name"], "PC")
 

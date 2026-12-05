@@ -14,6 +14,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -22,6 +23,7 @@ import unittest
 
 BACKEND = Path(__file__).resolve().parent.parent / "bin/uuremote-viewer"
 FRONTEND = BACKEND.with_name("uu-headless")
+LOCAL_TMP = "/private/tmp" if sys.platform == "darwin" else "/tmp"
 READY = b"__LOCAL_TEST_READY__"
 
 
@@ -50,7 +52,7 @@ class Broker:
     """One synthetic owned session; only local protocol operations are recorded."""
 
     def __init__(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix="uu-native-pty-", dir="/private/tmp")
+        self.temporary = tempfile.TemporaryDirectory(prefix="uu-native-pty-", dir=LOCAL_TMP)
         self.path = str(Path(self.temporary.name) / "s")
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(self.path)
@@ -176,7 +178,7 @@ class NativeTerminalTests(unittest.TestCase):
 
     def test_check_startup_failure_still_returns_json(self):
         """A local setup error stays machine-readable before any broker starts."""
-        with tempfile.TemporaryDirectory(prefix="uu-native-check-", dir="/private/tmp") as temporary:
+        with tempfile.TemporaryDirectory(prefix="uu-native-check-", dir=LOCAL_TMP) as temporary:
             root = Path(temporary)
             (root / "bin").mkdir()
             executable = root / "bin/uu-headless"
@@ -189,11 +191,11 @@ class NativeTerminalTests(unittest.TestCase):
 
     def test_invalid_ssh_configuration_returns_json_before_open(self):
         """Reject shell syntax in the destination without touching any socket."""
-        with tempfile.TemporaryDirectory(prefix="uu-native-check-", dir="/private/tmp") as temporary:
+        with tempfile.TemporaryDirectory(prefix="uu-native-check-", dir=LOCAL_TMP) as temporary:
             config = Path(temporary) / "config.json"
             config.write_text(json.dumps({"uu_device_id": "a" * 16, "ssh_host": "host;exit",
                                           "ssh_user": "test", "ssh_port": 22}))
-            result = subprocess.run([str(BACKEND), "terminal-ssh-local", "/private/tmp/nonexistent-uu-fixture",
+            result = subprocess.run([str(BACKEND), "terminal-ssh-local", str(Path(LOCAL_TMP) / "nonexistent-uu-fixture"),
                                      str(config), "a" * 16, "--check"], capture_output=True, timeout=5)
             self.assertNotEqual(result.returncode, 0)
             self.assertIs(json.loads(result.stdout)["ok"], False)

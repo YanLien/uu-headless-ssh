@@ -3,6 +3,7 @@ mod broker;
 mod catalog;
 mod cli;
 mod config;
+mod platform;
 mod process;
 
 use cli::{Action, Options};
@@ -105,9 +106,7 @@ fn sessions(rows: &[Value], json: bool) {
 }
 
 fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> {
-    if !cfg!(target_os = "macos") {
-        return Err("控制端目前仅支持 macOS / The controller currently supports macOS only".into());
-    }
+    platform::supported()?;
     if options.action == Action::Devices {
         catalog::print_devices(&catalog::devices(root)?, options.json);
         return Ok(());

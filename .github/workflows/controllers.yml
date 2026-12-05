@@ -1,0 +1,33 @@
+name: Controller checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust checks
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - name: Build text-only controllers
+        run: python3 scripts/build.py --debug
+      - name: Check native entry
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked --target-dir .build/native
+          cargo clippy --locked --target-dir .build/native -- -D warnings
+      - name: Check terminal protocol
+        working-directory: .build/upstream
+        env:
+          TMPDIR: /tmp
+        run: cargo test --locked --features headless-tools --bin uuremote-viewer -- --test-threads=1
+      - name: Check real local sockets and PTYs
+        run: python3 -m unittest discover -s tests -v

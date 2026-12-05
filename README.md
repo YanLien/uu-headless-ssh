@@ -2,7 +2,7 @@
 
 目标是让支持相应能力的设备通过 UU 互相连接，使用统一的 `uu connect` 入口访问远端终端。
 
-**当前控制端实现仅支持 macOS。** Mac 可以选择 Windows 或兼容 Linux UU 被控端作为独立目标；Linux 直接连接使用其自己的 UU 设备 ID。Windows、Linux 作为控制端的适配尚未实现。
+**控制端已实现 macOS 和 Linux，Windows 控制端尚未适配。** 两种控制端沿用同一套命令，选择提供 UU 终端能力的被控设备；Linux 直接目标使用其自己的 UU 设备 ID。
 
 ```sh
 uu devices                 # 获取设备名称、ID、在线状态
@@ -15,7 +15,7 @@ uu connect office          # 用目标别名连接
 
 ## 安装与设备发现
 
-控制端当前支持 macOS，需要安装并登录网易 UU 远程。构建需要 Rust / Cargo、Swift / Xcode Command Line Tools、Python 3.9+ 和 Git。
+macOS 需要安装并登录网易 UU 远程。两种控制端构建均需要 Rust / Cargo、Python 3.9+、Git 和 C 编译工具链；macOS 还需要 Swift / Xcode Command Line Tools。文本模式构建不需要 X11、GTK 或显示服务。
 
 ```sh
 git clone https://github.com/YanLien/uu-headless-ssh.git
@@ -24,6 +24,10 @@ python3 scripts/build.py --install
 ```
 
 默认构建 release 优化版本，在 `~/.local/bin/uu` 安装短入口。该目录需要在 `PATH` 中。已有同名第三方命令时安装会停止，不替换它；也可以直接用仓库内 `./bin/uu`。
+
+macOS 默认复用官方 App 的本机登录。Linux 需要已有兼容 UU 客户端的本机登录文件，默认读取 `$XDG_CONFIG_HOME/uuremote/config.json`，未设置 XDG 路径时读取 `~/.config/uuremote/config.json`。本项目尚未提供 Linux 首次登录入口，不要把目标路线的 `config.json` 当成登录文件。
+
+也可以用 `UU_HEADLESS_AUTH_CONFIG=/path/to/auth.json` 指向本机现有登录。文件必须属于当前用户、不可为符号链接、权限为 `600`，包含 `user_id`、`device_id`、`client_id`、`token`、`csrf` 字符串，`system_id` 可缺省。程序只读取，不复制凭据，也不输出令牌。
 
 ```sh
 uu devices
@@ -138,7 +142,7 @@ uu check linux
 
 检查输出 JSON：直接目标检查终端服务与会话查询，不创建远端 Shell；经 Windows 跳转的 Linux 目标创建一次临时终端，验证 `hostname`、`id -un`、`uname -s`，清理确认后才报告成功。输出的 `kind` 明确区分两种检查。
 
-同一设备支持多个本地窗口。同一登录身份的不同 UU 设备并发仍可能互相释放信令连接，因此程序会阻止竞争后台启动。官方 UU 已有远控或无法确认其连接状态时，也不会另启后台；设备发现命令仍可独立查询。
+同一设备支持多个本地窗口。同一登录身份的不同 UU 设备并发仍可能互相释放信令连接，因此程序会阻止竞争后台启动。macOS 上官方 UU 已有远控或无法确认其连接状态时，不会另启后台。Linux 上发现同用户的其他 `uuremote-server` / `uuremote-viewer` 进程时拒绝新建后台，避免复用其登录身份造成冲突；同一设备的现有共享后台可以继续复用。设备发现命令仍可独立查询。
 
 ## 实现与验证
 
@@ -147,6 +151,7 @@ uu check linux
 | `src/cli.rs`、`src/config.rs` | 公共命令、目标与路线解析 |
 | `src/broker.rs` | 共享后台、启动锁、账号连接锁与主动断开 |
 | `src/catalog.rs` | 只读设备发现与显示 |
+| `src/platform.rs` | 本机登录来源、运行目录和连接共存检查 |
 | `scripts/credentials.swift` | 预编译登录辅助程序，内存中读取已有登录 |
 | `scripts/build.py` | 固定上游、应用补丁、release 构建和短命令安装 |
 | `macos-headless.patch` | Rust 协议客户端、设备查询、会话与终端兼容补丁 |
@@ -155,9 +160,21 @@ uu check linux
 
 更新源码后执行 `python3 scripts/build.py --install`。构建器能升级已知旧补丁，保留不冲突的本地修改；未知或冲突修改时停止。开发构建可使用 `--debug`。
 
+`--target x86_64-unknown-linux-gnu` 可交叉构建到 `.build/dist/x86_64-unknown-linux-gnu/bin`，不覆盖本机安装。需先安装相应 Rust 目标和交叉 C 编译器。仓库提供 Zig 适配脚本；例如在装有 Zig 的 macOS 上：
+
+```sh
+rustup target add x86_64-unknown-linux-gnu
+CC_x86_64_unknown_linux_gnu="$PWD/scripts/zig-cc.py" \
+AR_x86_64_unknown_linux_gnu="$PWD/scripts/zig-ar.sh" \
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$PWD/scripts/zig-cc.py" \
+python3 scripts/build.py --target x86_64-unknown-linux-gnu
+```
+
+适配脚本默认生成 x86_64 Linux / glibc 2.28 目标，可通过 `UU_ZIG_TARGET` 调整 Zig 目标。`--target` 不能与 `--install` 同用。
+
 2026-11-14 的迁移前版本验证过 Windows 多终端隔离和经 Windows SSH 的真实链路。2026-12-05 新设备查询已实际读取到账号设备；命名目标、继承描述符、会话管理与主动断开使用本地模拟和真实本地 socket / PTY 验证。历史实机结果不作为新版本全部路线已实测的证明。
 
-当前本地验证共 245 项通过：216 项协议 viewer 测试、12 项原生入口测试、17 项构建与命令集成测试；原生入口通过 Clippy 检查。另有一个只供子进程测试调用的夹具按设计不单独执行。
+当前 macOS 本地验证共 248 项通过：216 项协议 viewer 测试、15 项原生入口测试、17 项构建与命令集成测试；原生入口通过 Clippy 检查。另有一个只供子进程测试调用的夹具按设计不单独执行。x86_64 Linux release 已交叉构建；Linux 运行测试见仓库的 [Controller checks](https://github.com/YanLien/uu-headless-ssh/actions/workflows/controllers.yml)，全部使用合成凭据和本地模拟服务，不证明真实 Linux 设备间链路已验证。
 
 ```sh
 cargo test --locked --target-dir .build/native

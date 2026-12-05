@@ -15,7 +15,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     time::{Duration, Instant},
 };
 
@@ -87,9 +87,7 @@ fn private_directory(path: &Path) -> Result<(), String> {
 }
 
 fn runtime_paths(device: &str) -> Result<(PathBuf, PathBuf), String> {
-    let directory = PathBuf::from(format!("/private/tmp/uu-headless-{}", unsafe {
-        libc::geteuid()
-    }));
+    let directory = crate::platform::runtime_directory();
     private_directory(&directory)?;
     let hash = format!("{:x}", Sha256::digest(device.as_bytes()));
     // Keep the existing socket namespace so migration reuses a running broker.
@@ -121,18 +119,6 @@ fn private_lock(path: &Path) -> Result<File, String> {
         return Err("后台锁权限不安全 / Shared terminal lock is not private".into());
     }
     Ok(file)
-}
-
-fn official_connection_active() -> Result<bool, String> {
-    let mut command = Command::new("/Applications/UURemote.app/Contents/Helpers/uuyc-cli");
-    command.args(["device", "status", "--json"]);
-    let response = process::json_output(&mut command, Duration::from_secs(8))?;
-    if response["success"] == true {
-        if let Some(active) = response["data"]["hasActiveConnections"].as_bool() {
-            return Ok(active);
-        }
-    }
-    Err("无法确认官方 UU 状态 / Cannot confirm official UU connection state".into())
 }
 
 /// Until the protocol supports multiple device peers on one signaling identity,
@@ -168,18 +154,12 @@ fn connection_lock(socket: &Path) -> Result<File, String> {
 /// needed by the backend. All credentials stay in that child's environment.
 fn spawn(root: &Path, device: &str, socket: &Path, lock: &File) -> Result<Child, String> {
     let identity_lock = connection_lock(socket)?;
-    if official_connection_active()? {
-        return Err("官方 UU 正在远控，未启动独立连接 / Official UU has an active remote connection; a separate connection was not started".into());
-    }
-    let helper = root.join("bin/uu-headless-login");
-    if !helper.is_file() {
-        return Err("请重新构建登录辅助程序 / Rebuild first: python3 scripts/build.py".into());
-    }
+    crate::platform::ensure_connection_available()?;
+    let login = crate::platform::Login::discover(root)?;
     let fd = lock.as_raw_fd();
     let identity_fd = identity_lock.as_raw_fd();
-    let mut command = Command::new(helper);
+    let mut command = login.command(&root.join("bin/uuremote-viewer"));
     command
-        .arg(root.join("bin/uuremote-viewer"))
         .args(["terminal-server", device])
         .arg(socket)
         .env("UU_TERMINAL_LOCK_FD", fd.to_string())
@@ -326,6 +306,7 @@ fn ensure_with(
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::process::Command;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -439,8 +420,8 @@ mod tests {
     impl Directory {
         fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let path = PathBuf::from(format!(
-                "/private/tmp/uu-native-test-{}-{}-{}",
+            let path = crate::platform::temporary_base().join(format!(
+                "uu-native-test-{}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

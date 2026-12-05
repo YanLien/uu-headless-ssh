@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the pinned UU protocol client with the macOS compatibility patch."""
+"""Build the pinned text-only UU controller for macOS or Linux."""
 import argparse
 import fcntl
 from pathlib import Path
@@ -71,17 +71,25 @@ def main():
     profiles.add_argument("--release", action="store_true", help="Use optimized binaries (the default).")
     profiles.add_argument("--debug", action="store_true", help="Use a faster, unoptimized development build.")
     parser.add_argument("--install", action="store_true", help="Install the uu entry in ~/.local/bin.")
+    parser.add_argument("--target", help="Cross-build a Rust Linux target into .build/dist/TARGET/bin.")
     args = parser.parse_args()
-    if sys.platform != "darwin":
-        raise RuntimeError("This launcher currently supports macOS only")
-    for command in ["git", "cargo", "swift"]:
+    if sys.platform not in ["darwin", "linux"]:
+        raise RuntimeError("The build currently supports macOS and Linux controllers")
+    if args.target and ("linux" not in args.target or not re.fullmatch(r"[A-Za-z0-9_.-]+", args.target)):
+        raise RuntimeError("Cross-build currently supports Linux targets only")
+    if args.target and args.install:
+        raise RuntimeError("Cross-built files are packaged separately; omit --install")
+    commands = ["git", "cargo"]
+    if sys.platform == "darwin" and not args.target:
+        commands.append("swiftc")
+    for command in commands:
         if shutil.which(command) is None:
             raise RuntimeError(f"Required command is missing: {command}")
     cache = ROOT / ".build"
     cache.mkdir(exist_ok=True)
     with (cache / "build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        build(not args.debug)
+        build(not args.debug, args.target)
         if args.install:
             install_entry()
 
@@ -100,7 +108,7 @@ def install_entry():
     print("Installed:", entry)
 
 
-def build(release):
+def build(release, target=None):
     repository, commit = (ROOT / "UPSTREAM.txt").read_text().splitlines()[:2]
     if repository != "https://github.com/VallierDev/uu-remote-linux" or not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise RuntimeError("Unexpected upstream source configuration")
@@ -118,31 +126,40 @@ def build(release):
     record = ROOT / ".build/applied-headless.patch"
     apply_compatibility(source, ROOT / "macos-headless.patch", record, known_patches(record))
 
-    build = ["cargo", "build", "--locked", "--features", "native-viewer", "--bin", "uuremote-viewer"]
+    build = ["cargo", "build", "--locked", "--features", "headless-tools", "--bin", "uuremote-viewer"]
+    if target:
+        build.extend(["--target", target])
     if release:
         build.append("--release")
     run(*build, cwd=source)
     profile = "release" if release else "debug"
-    destination = ROOT / "bin"
-    destination.mkdir(exist_ok=True)
+    destination = ROOT / ".build/dist" / target / "bin" if target else ROOT / "bin"
+    destination.mkdir(parents=True, exist_ok=True)
     # Compile the login bridge once instead of interpreting Swift on each new
     # broker. It still reads credentials only in memory and immediately execs.
-    login = destination / "uu-headless-login.new"
-    run("swiftc", "-O", str(ROOT / "scripts/credentials.swift"), "-o", str(login))
+    names = []
+    if sys.platform == "darwin" and not target:
+        login = destination / "uu-headless-login.new"
+        run("swiftc", "-O", str(ROOT / "scripts/credentials.swift"), "-o", str(login))
+        names.append("uu-headless-login")
     native = ["cargo", "build", "--locked", "--manifest-path", str(ROOT / "Cargo.toml"),
               "--target-dir", str(ROOT / ".build/native")]
     if release:
         native.append("--release")
+    if target:
+        native.extend(["--target", target])
     run(*native, cwd=ROOT)
 
     # Prepare all artifacts before replacing anything. Running brokers retain
     # their executable inode and config.json is never rewritten by a build.
+    backend_output = source / "target" / target if target else source / "target"
+    native_output = ROOT / ".build/native" / target if target else ROOT / ".build/native"
     for name, artifact in [
-        ("uuremote-viewer", source / "target" / profile / "uuremote-viewer"),
-        ("uu-headless", ROOT / ".build/native" / profile / "uu-headless"),
+        ("uuremote-viewer", backend_output / profile / "uuremote-viewer"),
+        ("uu-headless", native_output / profile / "uu-headless"),
     ]:
         shutil.copy2(artifact, destination / (name + ".new"))
-    for name in ["uu-headless-login", "uuremote-viewer", "uu-headless"]:
+    for name in names + ["uuremote-viewer", "uu-headless"]:
         (destination / (name + ".new")).replace(destination / name)
         print("Built:", destination / name)
     alias = destination / "uu"

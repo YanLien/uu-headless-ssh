@@ -1,3 +1,30 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 9960dc12cfac5c9d7d7ae6f0b8e6139d94316ec4..223db41038e0a061c28aad43266b02e468a9af8c 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -22,6 +22,7 @@ required-features = ["native-viewer"]
+ [features]
+ default = []
+ native-viewer = []
++headless-tools = ["native-viewer"]
+ viewer-ffmpeg = ["native-viewer", "dep:ffmpeg-next"]
+ viewer-sdl = ["native-viewer", "dep:sdl2", "dep:ab_glyph", "dep:png"]
+ wayland = []
+diff --git a/build.rs b/build.rs
+index 6a4073c9ca5013dc6a2b459c82aa3960a60e09b7..a6561ee1efebb387e47eacd4e3b3572eb237fb94 100644
+--- a/build.rs
++++ b/build.rs
+@@ -1,4 +1,10 @@
+ fn main() {
++    // Terminal-only controllers never build desktop capture, input injection,
++    // GTK or display-server engines, including when compiled on Linux.
++    if std::env::var_os("CARGO_FEATURE_HEADLESS_TOOLS").is_some() {
++        println!("cargo:rustc-check-cfg=cfg(uu_gtk)");
++        return;
++    }
+     println!("cargo:rerun-if-changed=c_engine/dmabuf_frame.h");
+     println!("cargo:rerun-if-changed=c_engine/wayland_transform.h");
+     println!("cargo:rerun-if-changed=c_engine/portal_clipboard.inc");
 diff --git a/src/auth.rs b/src/auth.rs
 index 13302ad2099aa7c3f734997e0b9c95d387f51e45..431d5413ba9052ffc448ffcdd0e9b28982a5625d 100644
 --- a/src/auth.rs

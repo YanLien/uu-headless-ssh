@@ -5,11 +5,12 @@ import tempfile
 import unittest
 
 from scripts.build import apply_compatibility
+from test_native_terminal import LOCAL_TMP
 
 
 class PatchUpgradeTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix="uu-patch-test-", dir="/private/tmp")
+        self.temporary = tempfile.TemporaryDirectory(prefix="uu-patch-test-", dir=LOCAL_TMP)
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.source = self.root / "source"

@@ -6,7 +6,7 @@ mod config;
 mod platform;
 mod process;
 
-use cli::{Action, CleanupMode, ExecInput, Options};
+use cli::{Action, CleanupMode, ExecInput, FileKind, Options};
 use config::{Config, Connection};
 use serde_json::{json, Value};
 use std::{
@@ -173,11 +173,66 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
     if !executable.is_file() {
         return Err("请先构建 / Build first: python3 scripts/build.py".into());
     }
+    let file_request = if let Action::File(file) = &options.action {
+        if route.ssh.is_some() {
+            return Err(
+                "文件传输暂需直接 UU 目标 / File transfer currently requires a direct UU target"
+                    .into(),
+            );
+        }
+        let local_path = |value: &str, upload: bool| -> Result<PathBuf, String> {
+            let path = std::env::current_dir()
+                .map_err(|_| "Cannot resolve local directory")?
+                .join(value);
+            if upload {
+                let path = path
+                    .canonicalize()
+                    .map_err(|_| "上传文件不存在 / Upload file does not exist")?;
+                if !path.is_file() {
+                    return Err("上传需要普通文件 / Upload requires a regular file".into());
+                }
+                Ok(path)
+            } else {
+                if std::fs::symlink_metadata(&path).is_ok() {
+                    return Err("下载目标已存在 / Download destination already exists".into());
+                }
+                let parent = path
+                    .parent()
+                    .ok_or("Missing download directory")?
+                    .canonicalize()
+                    .map_err(|_| "下载目录不存在 / Download directory does not exist")?;
+                if !parent.is_dir() {
+                    return Err("Invalid download directory".into());
+                }
+                Ok(parent.join(path.file_name().ok_or("Invalid download name")?))
+            }
+        };
+        let request = match file.kind {
+            FileKind::List => json!({"operation":"list","remote":file.source}),
+            FileKind::Put => {
+                json!({"operation":"put","local":local_path(&file.source,true)?,"remote":file.destination})
+            }
+            FileKind::Get => {
+                json!({"operation":"get","remote":file.source,"local":local_path(file.destination.as_deref().unwrap(),false)?})
+            }
+        };
+        Some(
+            json!({"request":request,"timeout_seconds":file.timeout,"target":route.name,"json":options.json}),
+        )
+    } else {
+        None
+    };
     let socket = broker::ensure(root, &route.device)?;
     let mut command = Command::new(executable);
     let mut inherited_route = None;
     let check = matches!(options.action, Action::Check | Action::LegacySsh(true));
     match options.action {
+        Action::File(_) => {
+            command
+                .arg("files-local")
+                .arg(&socket)
+                .env("UU_FILE_REQUEST", file_request.unwrap().to_string());
+        }
         Action::Exec(exec) => {
             let (script, argv, stdin) = match exec.input {
                 ExecInput::Stdin => (None, None, true),
@@ -287,6 +342,7 @@ fn main() {
     }
     let result = cli::parse(&args).and_then(|options| {
         let exec_json=options.json&&matches!(options.action,Action::Exec(_));
+        let file_json=options.json&&matches!(options.action,Action::File(_));
         let exec_target=options.target.clone();
         let check = matches!(options.action, Action::Check | Action::LegacySsh(true));
         let result = (|| {
@@ -304,7 +360,11 @@ fn main() {
                 .unwrap_or_else(|| root.join("config.json"));
             run(root, &config, options)
         })();
-        if exec_json {
+        if file_json {
+            if let Err(error)=&result {
+                println!("{}",json!({"ok":false,"target":exec_target,"entries":null,"timed_out":false,"cancelled":false,"cleanup_confirmed":null,"error":error}));
+            }
+        }else if exec_json {
             if let Err(error)=&result {
                 println!("{}",json!({"ok":false,"target":exec_target,"exit_code":null,"output":"", "output_kind":"merged_terminal",
                     "timed_out":false,"cancelled":false,"cleanup_confirmed":null,"error":error}));

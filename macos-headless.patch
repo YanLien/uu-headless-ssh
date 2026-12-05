@@ -2279,6 +2279,673 @@ index 0000000000000000000000000000000000000000..c163942ebb114b71c5f4dd493d03e8a4
 +    assert!(result.cleanup_confirmed);
 +    assert_eq!(result.error, Some("output_limit_exceeded"));
 +}
+diff --git a/src/viewer/tools/file_ipc.rs b/src/viewer/tools/file_ipc.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7486b529632f88bb5d3f8bf92f073d6a4acd0f21
+--- /dev/null
++++ b/src/viewer/tools/file_ipc.rs
+@@ -0,0 +1,368 @@
++//! File operations share the terminal peer and own a serialized transfer slot.
++//! Dropped clients cancel their workers; shutdown still waits for cleanup.
++use super::{
++    files::Files,
++    terminal_ipc::{self, Message},
++};
++use serde::{Deserialize, Serialize};
++use std::{
++    path::PathBuf,
++    sync::{
++        atomic::{AtomicBool, Ordering},
++        Arc,
++    },
++};
++use tokio::{
++    io::{AsyncRead, AsyncWrite},
++    sync::{oneshot, watch, Mutex},
++};
++
++#[derive(Clone, Deserialize, Serialize)]
++#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
++pub enum Request {
++    List { remote: String },
++
++    Put { local: PathBuf, remote: String },
++
++    Get { remote: String, local: PathBuf },
++}
++
++impl Request {
++    pub fn validate(&self) -> Result<(), String> {
++        let (remote, local) = match self {
++            Self::List { remote } => (remote, None),
++            Self::Put { local, remote } | Self::Get { remote, local } => (remote, Some(local)),
++        };
++        if remote.is_empty()
++            || remote.len() > 32768
++            || remote.contains('\0')
++            || local.is_some_and(|path| !path.is_absolute())
++        {
++            return Err("文件路径无效 / Invalid file path".into());
++        }
++        Ok(())
++    }
++}
++
++#[derive(Serialize, Deserialize)]
++pub struct Outcome {
++    pub ok: bool,
++
++    pub cancelled: bool,
++
++    pub cleanup_confirmed: bool,
++
++    pub entries: Option<Vec<serde_json::Value>>,
++
++    pub error: Option<String>,
++}
++
++impl Outcome {
++    fn failure(error: &str) -> Self {
++        Self {
++            ok: false,
++            cancelled: false,
++            cleanup_confirmed: true,
++            entries: None,
++            error: Some(error.into()),
++        }
++    }
++}
++
++/// One receive cursor serves the file channel. A second file job is rejected;
++/// terminal jobs keep using their separate channel without this gate.
++pub struct Service {
++    core: Arc<Files>,
++
++    gate: Arc<Mutex<()>>,
++
++    jobs: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
++
++    closing: AtomicBool,
++}
++
++impl Service {
++    pub fn new(core: Files) -> Arc<Self> {
++        Arc::new(Self {
++            core: Arc::new(core),
++            gate: Arc::new(Mutex::new(())),
++            jobs: Default::default(),
++            closing: AtomicBool::new(false),
++        })
++    }
++
++    async fn perform(&self, request: &Request) -> Result<Option<Vec<serde_json::Value>>, String> {
++        match request {
++            Request::List { remote } => {
++                let rows = self.core.list_dir(remote).await?;
++                Ok(Some(rows.into_iter().map(|row|serde_json::json!({"kind":row.kind,"name":row.name,"size":row.size,"modified":row.modified,"path":row.path})).collect()))
++            }
++            Request::Put { local, remote } => {
++                let (parent, name) =
++                    super::files::split_remote(remote).ok_or("Invalid remote file name")?;
++                if self
++                    .core
++                    .list_dir(parent)
++                    .await?
++                    .iter()
++                    .any(|row| row.name.eq_ignore_ascii_case(name))
++                {
++                    return Err(
++                        "目标已存在，拒绝覆盖 / Destination already exists; refusing overwrite"
++                            .into(),
++                    );
++                }
++                self.core.upload(local, remote).await?;
++                Ok(None)
++            }
++            Request::Get { remote, local } => {
++                if std::fs::symlink_metadata(local).is_ok() {
++                    return Err(
++                        "目标已存在，拒绝覆盖 / Destination already exists; refusing overwrite"
++                            .into(),
++                    );
++                }
++                self.core.download_new(remote, local).await?;
++                Ok(None)
++            }
++        }
++    }
++
++    pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
++        self: Arc<Self>,
++        mut socket: S,
++        request: Request,
++    ) {
++        if let Err(error) = request.validate() {
++            let _ = terminal_ipc::write(&mut socket, &Message::FileDone(Outcome::failure(&error)))
++                .await;
++            return;
++        }
++        let Ok(slot) = self.gate.clone().try_lock_owned() else {
++            let _ = terminal_ipc::write(
++                &mut socket,
++                &Message::FileDone(Outcome::failure("文件通道正忙 / File channel is busy")),
++            )
++            .await;
++            return;
++        };
++        if self.closing.load(Ordering::Acquire) {
++            let _ = terminal_ipc::write(
++                &mut socket,
++                &Message::FileDone(Outcome::failure("连接正在关闭 / Connection is closing")),
++            )
++            .await;
++            return;
++        }
++        let (cancel, mut cancellation) = watch::channel(false);
++        struct Cancel(watch::Sender<bool>);
++        impl Drop for Cancel {
++            fn drop(&mut self) {
++                let _ = self.0.send(true);
++            }
++        }
++        let cancel = Cancel(cancel);
++        let (sender, result) = oneshot::channel();
++        let worker = self.clone();
++        let job = tokio::spawn(async move {
++            let _slot = slot;
++            let mut cancelled = *cancellation.borrow() || worker.closing.load(Ordering::Acquire);
++            let result = if cancelled {
++                Err("文件传输已取消 / File transfer cancelled".into())
++            } else {
++                let operation = worker.perform(&request);
++                tokio::pin!(operation);
++                tokio::select! {
++                    result=&mut operation=>result,
++                    _=cancellation.changed()=>{
++                        cancelled=true;
++                        worker.core.cancel();
++                        match tokio::time::timeout(std::time::Duration::from_secs(8),&mut operation).await {
++                            Ok(result)=>result,
++                            Err(_)=>{worker.core.poison();Err("文件传输清理未确认 / File cleanup unconfirmed".into())},
++                        }
++                    },
++                }
++            };
++            let cleanup_confirmed = worker.core.usable();
++            let outcome = match result {
++                Ok(entries) => Outcome {
++                    ok: !cancelled,
++                    cancelled,
++                    cleanup_confirmed,
++                    entries,
++                    error: None,
++                },
++                Err(error) => Outcome {
++                    ok: false,
++                    cancelled,
++                    cleanup_confirmed,
++                    entries: None,
++                    error: Some(error),
++                },
++            };
++            let _ = sender.send(outcome);
++        });
++        {
++            let mut jobs = self.jobs.lock().unwrap();
++            jobs.retain(|job| !job.is_finished());
++            jobs.push(job);
++        }
++        let (mut reader, mut writer) = tokio::io::split(socket);
++        tokio::pin!(result);
++        let response = tokio::select! {
++            result=&mut result=>result.ok(),
++            _=terminal_ipc::read(&mut reader)=>{
++                let _=cancel.0.send(true);
++                result.await.ok()
++            },
++        };
++        if let Some(response) = response {
++            let _ = terminal_ipc::write(&mut writer, &Message::FileDone(response)).await;
++        }
++    }
++
++    /// Held outside the cancellable peer operation so shutdown drains workers.
++    pub async fn finish(&self) -> bool {
++        self.closing.store(true, Ordering::Release);
++        self.core.cancel();
++        let jobs = std::mem::take(&mut *self.jobs.lock().unwrap());
++        for mut job in jobs {
++            if !matches!(
++                tokio::time::timeout(std::time::Duration::from_secs(10), &mut job).await,
++                Ok(Ok(()))
++            ) {
++                job.abort();
++                let _ = job.await;
++                self.core.poison();
++            }
++        }
++        self.core.usable()
++    }
++}
++
++/// The outer viewer retains this handle after dropping its peer operation.
++#[derive(Clone, Default)]
++pub struct Registry {
++    service: Arc<std::sync::Mutex<Option<Arc<Service>>>>,
++
++    // Keep channel demultiplexing alive through both file and terminal cleanup.
++    router: Arc<std::sync::Mutex<Option<super::Abort<()>>>>,
++}
++
++impl Registry {
++    pub fn set_router(&self, router: super::Abort<()>) {
++        *self.router.lock().unwrap() = Some(router);
++    }
++
++    pub fn set(&self, service: Arc<Service>) {
++        *self.service.lock().unwrap() = Some(service);
++    }
++
++    pub async fn finish(&self) -> bool {
++        let service = self.service.lock().unwrap().clone();
++        match service {
++            Some(service) => service.finish().await,
++            None => true,
++        }
++    }
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct ClientRequest {
++    request: Request,
++
++    timeout_seconds: u64,
++
++    target: String,
++
++    json: bool,
++}
++
++impl ClientRequest {
++    pub fn load() -> Result<Self, String> {
++        let encoded = std::env::var("UU_FILE_REQUEST").map_err(|_| "File request missing")?;
++        if encoded.len() > 120000 {
++            return Err("File request too large".into());
++        }
++        let value: Self = serde_json::from_str(&encoded).map_err(|_| "Invalid file request")?;
++        value.request.validate()?;
++        if !(1..=86400).contains(&value.timeout_seconds) {
++            return Err("Invalid file timeout".into());
++        }
++        Ok(value)
++    }
++}
++
++/// Keep the same read future alive when interrupted, including across a partial
++/// frame. The final reply describes both the result and cleanup confirmation.
++pub async fn client(path: &std::path::Path, request: ClientRequest) -> i32 {
++    let operation=async {
++        let mut interrupt=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).map_err(|_|"Cannot watch signal")?;
++        let mut terminate=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|_|"Cannot watch signal")?;
++        let mut hangup=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).map_err(|_|"Cannot watch signal")?;
++        let socket=tokio::net::UnixStream::connect(path).await.map_err(|_|"Shared connection unavailable")?;
++        let (mut reader,mut writer)=socket.into_split();
++        terminal_ipc::write(&mut writer,&Message::File(request.request.clone())).await?;
++        let reply=terminal_ipc::read(&mut reader);
++        tokio::pin!(reply);
++        let mut stopped=0;
++        let response=tokio::select! {
++            reply=&mut reply=>Some(reply),
++            _=tokio::time::sleep(std::time::Duration::from_secs(request.timeout_seconds))=>{stopped=124;None},
++            _=interrupt.recv()=>{stopped=130;None},
++            _=terminate.recv()=>{stopped=130;None},
++            _=hangup.recv()=>{stopped=130;None},
++        };
++        let response=if let Some(reply)=response {reply} else {
++            let _=tokio::time::timeout(std::time::Duration::from_secs(2),terminal_ipc::write(&mut writer,&Message::Close)).await;
++            tokio::time::timeout(std::time::Duration::from_secs(12),&mut reply).await.map_err(|_|"File cleanup acknowledgement timed out")?
++        }?;
++        match response {
++            Message::FileDone(outcome)=>Ok((outcome,stopped)),
++            _=>Err("Broker does not support shared file transfers".into()),
++        }
++    }.await;
++    let (mut outcome, stopped) = operation.unwrap_or_else(|error: String| {
++        let mut result = Outcome::failure(&error);
++        result.cleanup_confirmed = false;
++        (result, 0)
++    });
++    if stopped != 0 {
++        outcome.ok = false;
++        outcome.cancelled = stopped == 130;
++    }
++    let status = if !outcome.cleanup_confirmed {
++        1
++    } else if stopped != 0 {
++        stopped
++    } else if outcome.ok {
++        0
++    } else {
++        1
++    };
++    if request.json {
++        let mut value = serde_json::to_value(&outcome).unwrap_or_default();
++        value["target"] = serde_json::json!(request.target);
++        value["timed_out"] = serde_json::json!(stopped == 124);
++        println!("{value}");
++    } else if let Some(rows) = &outcome.entries {
++        for row in rows {
++            // A file name is display data, not a terminal control sequence.
++            let name = row["name"]
++                .as_str()
++                .unwrap_or("")
++                .chars()
++                .filter(|c| !c.is_control())
++                .collect::<String>();
++            println!("{}\t{}\t{name}", row["kind"], row["size"]);
++        }
++    } else if let Some(error) = &outcome.error {
++        eprintln!("uu files: {error}");
++    }
++    status
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/src/viewer/tools/file_ipc/tests.rs b/src/viewer/tools/file_ipc/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9bc1e8b330e741ec872f5befe118ccda527a2f68
+--- /dev/null
++++ b/src/viewer/tools/file_ipc/tests.rs
+@@ -0,0 +1,203 @@
++//! Exercise the file IPC lifecycle with real host protocol/file I/O and replaced
++//! WebRTC channels. Fault tests deliberately hold responses until cancellation.
++use super::*;
++use crate::viewer::tools::{self, blob, ints, nested, rpc, uint, wire, FILE};
++
++/// Own only a random test directory; no ambient remote or user paths are read.
++struct Directory(std::path::PathBuf);
++
++impl Directory {
++    fn new() -> Self {
++        let path = std::env::temp_dir().join(format!("uu-file-ipc-{}", wire::uuid()));
++        std::fs::create_dir(&path).unwrap();
++        Self(path)
++    }
++}
++
++impl Drop for Directory {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++/// Skip only the server's already-consumed first frame; result framing is real.
++async fn call(service: Arc<Service>, request: Request) -> Outcome {
++    let (mut client, server) = tokio::io::duplex(16384);
++    let worker = tokio::spawn(service.serve(server, request));
++    let Message::FileDone(result) = terminal_ipc::read(&mut client).await.unwrap() else {
++        panic!("missing result")
++    };
++    worker.await.unwrap();
++    result
++}
++
++/// A normal IPC roundtrip transfers binary data while both overwrite checks
++/// preserve an existing path. Downloaded files have private permissions.
++#[tokio::test]
++async fn roundtrip_preserves_binary_and_existing_destinations() {
++    use std::os::unix::fs::PermissionsExt;
++    let directory = Directory::new();
++    let source = directory.0.join("source");
++    let remote = directory.0.join("雪 remote");
++    let local = directory.0.join("copy");
++    let data: Vec<u8> = (0..131073).map(|n| (n % 251) as u8).collect();
++    std::fs::write(&source, &data).unwrap();
++    let (core, _, host, pump) = tools::tests::host_files();
++    let service = Service::new(core);
++    let put = Request::Put {
++        local: source,
++        remote: remote.to_str().unwrap().into(),
++    };
++    assert!(call(service.clone(), put.clone()).await.ok);
++    assert!(!call(service.clone(), put).await.ok);
++    let get = Request::Get {
++        remote: remote.to_str().unwrap().into(),
++        local: local.clone(),
++    };
++    assert!(call(service.clone(), get.clone()).await.ok);
++    assert_eq!(std::fs::read(&local).unwrap(), data);
++    assert_eq!(
++        std::fs::metadata(&local).unwrap().permissions().mode() & 0o077,
++        0
++    );
++    assert!(!call(service.clone(), get).await.ok);
++    assert_eq!(std::fs::read(&remote).unwrap(), data);
++    assert!(service.finish().await);
++    host.abort();
++    pump.abort();
++}
++
++/// The final link is exclusive even if an unrelated file appears after the
++/// public preflight. Failed publication removes only the private staging tree.
++#[tokio::test]
++async fn publication_never_replaces_a_racing_destination() {
++    let directory = Directory::new();
++    let remote = directory.0.join("remote");
++    let local = directory.0.join("existing");
++    std::fs::write(&remote, b"new bytes").unwrap();
++    std::fs::write(&local, b"preserve").unwrap();
++    let (core, _, host, pump) = tools::tests::host_files();
++    assert!(core
++        .download_new(remote.to_str().unwrap(), &local)
++        .await
++        .is_err());
++    assert_eq!(std::fs::read(local).unwrap(), b"preserve");
++    assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 2);
++    host.abort();
++    pump.abort();
++}
++
++/// A rejected concurrent job cannot cancel the job owning the file channel;
++/// closing the owner does cancel it, after which the channel remains usable.
++#[tokio::test]
++async fn busy_rejection_and_client_cancellation_release_the_slot() {
++    let (io, rx, input, mut output) = tools::tests::pair();
++    let (core, _) = Files::new(io, rx);
++    let service = Service::new(core);
++    let (mut client, server) = tokio::io::duplex(16384);
++    let request = Request::List {
++        remote: "synthetic".into(),
++    };
++    let worker = tokio::spawn(service.clone().serve(server, request.clone()));
++    output.recv().await.unwrap();
++    let busy = call(service.clone(), request.clone()).await;
++    assert!(!busy.ok);
++    assert!(!busy.cancelled);
++    terminal_ipc::write(&mut client, &Message::Close)
++        .await
++        .unwrap();
++    let Message::FileDone(cancelled) = terminal_ipc::read(&mut client).await.unwrap() else {
++        panic!()
++    };
++    assert!(cancelled.cancelled);
++    assert!(cancelled.cleanup_confirmed);
++    worker.await.unwrap();
++
++    let responder = tokio::spawn(async move {
++        let (_, packet) = output.recv().await.unwrap();
++        let id = uint(blob(blob(&packet, 21).unwrap(), 1).unwrap(), 1);
++        input
++            .send((FILE, rpc(id, true, 7, &ints(&[(4, 1)]))))
++            .await
++            .unwrap();
++    });
++    assert!(call(service.clone(), request).await.ok);
++    responder.await.unwrap();
++    assert!(service.finish().await);
++}
++
++/// Cancellation waits for the host's explicit task completion acknowledgement;
++/// neither an IPC disconnect nor the local write completing is sufficient.
++#[tokio::test]
++async fn upload_cancellation_waits_for_remote_acknowledgement() {
++    let directory = Directory::new();
++    let source = directory.0.join("source");
++    std::fs::write(&source, vec![1; 131073]).unwrap();
++    let (io, rx, input, mut output) = tools::tests::pair();
++    let (core, _) = Files::new(io, rx);
++    let service = Service::new(core);
++    let (started, ready) = oneshot::channel();
++    let host = tokio::spawn(async move {
++        let mut started = Some(started);
++        while let Some((_, packet)) = output.recv().await {
++            let r = blob(&packet, 21).unwrap();
++            let rid = uint(blob(r, 1).unwrap(), 1);
++            let ftp = blob(r, 8).unwrap();
++            for (case, response) in [(10, 7), (1, 1), (3, 3), (4, 4), (9, 6)] {
++                let Some(body) = blob(ftp, case) else {
++                    continue;
++                };
++                if case == 4 {
++                    let _ = started.take().unwrap().send(());
++                    continue;
++                }
++                let mut reply = blob(body, 1).map_or_else(Vec::new, |id| nested(1, id));
++                wire::int(
++                    if case == 10 {
++                        4
++                    } else if case == 9 {
++                        2
++                    } else {
++                        3
++                    },
++                    if case == 9 { 7 } else { 1 },
++                    &mut reply,
++                );
++                if case == 9 {
++                    assert_eq!(uint(body, 2), 7);
++                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
++                    input
++                        .send((FILE, rpc(rid, true, response, &reply)))
++                        .await
++                        .unwrap();
++                    return;
++                }
++                input
++                    .send((FILE, rpc(rid, true, response, &reply)))
++                    .await
++                    .unwrap();
++            }
++        }
++    });
++    let (mut client, server) = tokio::io::duplex(16384);
++    let worker = tokio::spawn(service.clone().serve(
++        server,
++        Request::Put {
++            local: source,
++            remote: "/tmp/synthetic".into(),
++        },
++    ));
++    ready.await.unwrap();
++    terminal_ipc::write(&mut client, &Message::Close)
++        .await
++        .unwrap();
++    let Message::FileDone(result) = terminal_ipc::read(&mut client).await.unwrap() else {
++        panic!()
++    };
++    assert!(result.cancelled);
++    assert!(result.cleanup_confirmed);
++    assert!(!result.ok);
++    host.await.unwrap();
++    worker.await.unwrap();
++    assert!(service.finish().await);
++}
+diff --git a/src/viewer/tools/files.rs b/src/viewer/tools/files.rs
+index 997046445afab2ff76fb5a8e62f9fd8a9fa5f8c2..894e6c78428e47987b9db0905aad5179ed501590 100644
+--- a/src/viewer/tools/files.rs
++++ b/src/viewer/tools/files.rs
+@@ -21,7 +21,7 @@ pub fn inflate(data:&[u8])->Result<Vec<u8>,String>{
+ /// Download block limit. Our host sends 32 KiB blocks; the official Windows host sends larger ones
+ /// (a 64 KiB file arrived as one block), bounded by the 256 KiB SCTP message size.
+ const MAX_BLOCK:usize=256*1024;
+-fn split_remote(remote:&str)->Option<(&str,&str)>{
++pub(super) fn split_remote(remote:&str)->Option<(&str,&str)>{
+     let cut=remote.rfind(['/','\\']);
+     let (dir,name)=match cut{Some(i)=>(&remote[..i],&remote[i+1..]),None=>("",remote)};
+     if name.is_empty(){return None}
+@@ -41,6 +41,9 @@ impl Drop for Stage {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}
+ struct Download {file:tokio::fs::File,written:u64,next:Option<u64>,blocks:BTreeMap<u64,Vec<u8>>}
+ impl Files {
+     pub fn new(io:Transport,rx:mpsc::Receiver<Packet>)->(Self,mpsc::Receiver<Progress>){let(tx,progress)=mpsc::channel(64);(Self{io,rx:AsyncMutex::new(rx),next:&NEXT,canceled:AtomicBool::new(false),poisoned:AtomicBool::new(false),wake:Notify::new(),progress:tx},progress)}
++    /// Cleanup state is independent of the user's operation result.
++    pub(super) fn usable(&self)->bool{!self.poisoned.load(Ordering::Acquire)}
++    pub(super) fn poison(&self){self.poisoned.store(true,Ordering::Release);}
+     /// Cancels the active operation; subsequent operations can reuse the session.
+     pub fn cancel(&self){self.canceled.store(true,Ordering::Release);self.wake.notify_waiters();}
+     async fn recv(&self,rx:&mut mpsc::Receiver<Packet>)->Result<Vec<u8>,String>{loop{
+@@ -101,11 +104,28 @@ impl Files {
+             if done!=size{return Err("Upload size changed".into())}
+             let mut b=id(task,1);wire::int(2,1,&mut b);let r=self.request(&mut rx,9,&b,6).await?;check(uint(&r,2))?;self.report(task,done,size);Ok(())
+         }.await;
+-        if result.is_err(){let mut b=id(task,1);wire::int(2,7,&mut b);let _=self.io.send(CONTROL,rpc(self.next.fetch_add(1,Ordering::Relaxed),false,9,&b)).await;}
++        if result.is_err(){
++            let mut b=id(task,1);wire::int(2,7,&mut b);let rid=self.next.fetch_add(1,Ordering::Relaxed);
++            let cleanup=async {
++                self.io.send(CONTROL,rpc(rid,false,9,&b)).await?;
++                loop {
++                    let (channel,data)=rx.recv().await.ok_or("File cleanup transport closed")?;
++                    if channel!=FILE{continue}
++                    if let Some(r)=blob(&data,22).filter(|r|blob(r,1).is_some_and(|h|uint(h,1)==rid)){
++                        let response=blob(r,4).and_then(|ftp|blob(ftp,6)).ok_or("Invalid file cleanup acknowledgement")?;
++                        return if matches!(uint(response,2),1|7){Ok::<(),String>(())}else{Err("File cancellation rejected".into())};
++                    }
++                }
++            };
++            if !matches!(tokio::time::timeout(Duration::from_secs(3),cleanup).await,Ok(Ok(()))){self.poison();}
++        }
+         result
+     }
+-    pub async fn download(&self,remote:&str,local:impl AsRef<Path>)->Result<(),String>{
+-        let local=local.as_ref();let mut rx=self.rx.lock().await;self.canceled.store(false,Ordering::Release);
++    pub async fn download(&self,remote:&str,local:impl AsRef<Path>)->Result<(),String>{self.download_inner(remote,local.as_ref(),false).await}
++    /// Commit a single file without replacing a path created during transfer.
++    pub async fn download_new(&self,remote:&str,local:impl AsRef<Path>)->Result<(),String>{self.download_inner(remote,local.as_ref(),true).await}
++    async fn download_inner(&self,remote:&str,local:&Path,no_replace:bool)->Result<(),String>{
++        let mut rx=self.rx.lock().await;self.canceled.store(false,Ordering::Release);
+         let task=self.next.fetch_add(1,Ordering::Relaxed);let mut b=id(task,0);wire::bytes(2,remote.as_bytes(),&mut b);
+         let mut accepted=false;let mut ended=false;
+         let result=async {
+@@ -114,8 +134,9 @@ impl Files {
+         let list=if let Some(ref e)=expanded{all(e,1)?}else{all(&r,3)?};
+         let files:Vec<(PathBuf,u64)>=list.iter().map(|f|Ok((safe(&text(f,1)?)?,uint(f,2)))).collect::<Result<_,String>>()?;
+         let folder=!text(&r,4)?.is_empty();if !folder && files.len()!=1{return Err("Invalid single file list".into())}
++        if no_replace && folder{return Err("Single-file download required".into())}
+         let stage=Stage(local.with_file_name(format!(".uu-download-{}",wire::uuid())));
+-        tokio::fs::create_dir(&stage.0).await.map_err(|_|"Cannot create download staging directory")?;
++        tokio::fs::DirBuilder::new().mode(0o700).create(&stage.0).await.map_err(|_|"Cannot create download staging directory")?;
+         let mut open:HashMap<u64,Download>=HashMap::new();let mut completed=std::collections::HashSet::new();let total=files.iter().try_fold(0u64,|sum,x|sum.checked_add(x.1)).ok_or("Download size overflow")?;let mut done=0;
+         loop {
+             let data=self.recv(&mut rx).await?;
+@@ -134,7 +155,7 @@ impl Files {
+                     if let Some((path,size))=index.checked_sub(1).and_then(|i|files.get(i as usize)) {
+                         if uint(body,3)!=*size || open.contains_key(&index)||completed.contains(&index){code=3}else{
+                             let path=stage.0.join(path);if let Some(p)=path.parent(){tokio::fs::create_dir_all(p).await.map_err(|_|"Cannot create download directory")?;}
+-                            match tokio::fs::OpenOptions::new().write(true).create_new(true).open(&path).await {
++                            match tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).await {
+                                 Ok(file)=>{open.insert(index,Download{file,written:0,next:None,blocks:BTreeMap::new()});},Err(_)=>code=6,
+                             }
+                         }
+@@ -159,7 +180,7 @@ impl Files {
+                     if index==u64::MAX {
+                         ended=true;check(uint(body,2))?;
+                         if completed.len()!=files.len() || !open.is_empty(){return Err("Incomplete download task".into())}
+-                        if folder {tokio::fs::rename(&stage.0,local).await.map_err(|_|"Cannot finalize download directory")?;}else{tokio::fs::rename(stage.0.join(&files[0].0),local).await.map_err(|_|"Cannot finalize download file")?;}
++                        if folder {tokio::fs::rename(&stage.0,local).await.map_err(|_|"Cannot finalize download directory")?;}else if no_replace{tokio::fs::hard_link(stage.0.join(&files[0].0),local).await.map_err(|_|"Cannot commit download without overwriting destination")?;}else{tokio::fs::rename(stage.0.join(&files[0].0),local).await.map_err(|_|"Cannot finalize download file")?;}
+                         self.report(task,done,total);return Ok(())
+                     }
+                     if let Some(mut d)=open.remove(&index){
 diff --git a/src/viewer/tools/lifecycle.rs b/src/viewer/tools/lifecycle.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..94476bee5f6198b0a88f54c53ed7027f37efa1bd
@@ -2611,16 +3278,17 @@ index 0000000000000000000000000000000000000000..94476bee5f6198b0a88f54c53ed7027f
 +    }
 +}
 diff --git a/src/viewer/tools/mod.rs b/src/viewer/tools/mod.rs
-index 3fa50362e2245f13bb05859a441eb27b14fa6579..45061062b8ed74f2007602eb6a9014a6d96c3ea3 100644
+index 3fa50362e2245f13bb05859a441eb27b14fa6579..ff26f0519e2746634520d2c57a0bf2d8319805c2 100644
 --- a/src/viewer/tools/mod.rs
 +++ b/src/viewer/tools/mod.rs
-@@ -1,9 +1,13 @@
+@@ -1,9 +1,14 @@
  //! Tool transports use only this peer's ordered channels; payloads are never logged.
  pub mod terminal;
 +pub mod lifecycle;
 +pub mod execution;
 +pub mod recovery;
  pub mod files;
++pub mod file_ipc;
  pub mod portmap;
  pub mod cli;
  pub mod terminal_ipc;
@@ -4250,10 +4918,10 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..9ea9b3570eec4e47f672fd163ea215a5
  }
  
 diff --git a/src/viewer/tools/terminal_ipc.rs b/src/viewer/tools/terminal_ipc.rs
-index addf567fdd4aa99a4992025e14d3016222a0be34..c31438cd9b3d97006766b1c0eb540f0e0841653b 100644
+index addf567fdd4aa99a4992025e14d3016222a0be34..83d1ca826282ce229e199acbefcbeb2d274f36af 100644
 --- a/src/viewer/tools/terminal_ipc.rs
 +++ b/src/viewer/tools/terminal_ipc.rs
-@@ -1,59 +1,461 @@
+@@ -1,59 +1,484 @@
 -//! Local TTY clients share the list process's Terminal; no cloud credentials cross IPC.
 -use super::{terminal::{Terminal,Event},cli};
 -use std::{path::{Path,PathBuf},sync::Arc};
@@ -4278,7 +4946,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..c31438cd9b3d97006766b1c0eb540f0e
 -impl Drop for Server {fn drop(&mut self){let _=std::fs::remove_file(&self.path);let _=std::fs::remove_dir(&self.dir);}}
 +//! Local TTY clients share one terminal transport; no cloud credentials cross IPC.
 +use super::{
-+    cli, execution, lifecycle, ssh,
++    cli, execution, file_ipc, lifecycle, ssh,
 +    terminal::{Event, Terminal},
 +};
 +use serde::{Deserialize, Serialize};
@@ -4297,14 +4965,18 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..c31438cd9b3d97006766b1c0eb540f0e
 +
 +#[derive(Serialize, Deserialize)]
 +pub(super) enum Message {
++    File(file_ipc::Request),
++
++    FileDone(file_ipc::Outcome),
++
 +    OpenExec,
 +
 +    ReadyExec {
-+        session:u32,
++        session: u32,
 +
-+        owned:Option<u32>,
++        owned: Option<u32>,
 +
-+        shell:Option<execution::Shell>,
++        shell: Option<execution::Shell>,
 +    },
 +    Open {
 +        session: Option<u32>,
@@ -4401,6 +5073,8 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..c31438cd9b3d97006766b1c0eb540f0e
 +    pub path: PathBuf,
 +
 +    listener: UnixListener,
++
++    files: Option<Arc<file_ipc::Service>>,
 +}
 +
 +impl Drop for Server {
@@ -4412,6 +5086,11 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..c31438cd9b3d97006766b1c0eb540f0e
 +
  impl Server {
 -    pub fn new()->Result<Self,String>{
++    fn with_files(mut self, files: Arc<file_ipc::Service>) -> Self {
++        self.files = Some(files);
++        self
++    }
++
 +    /// Bind only inside a directory private to this user. A stale socket may be
 +    /// replaced while the caller holds the inherited per-device process lock.
 +    pub fn at(path: &Path) -> Result<Self, String> {
@@ -4444,6 +5123,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..c31438cd9b3d97006766b1c0eb540f0e
 +            dir: dir.to_owned(),
 +            path: path.to_owned(),
 +            listener,
++            files: None,
 +        })
 +    }
 +
@@ -4464,6 +5144,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..c31438cd9b3d97006766b1c0eb540f0e
 +                dir,
 +                path,
 +                listener,
++                files: None,
 +            }),
 +            Err(_) => {
 +                let _ = std::fs::remove_dir(dir);
@@ -4539,9 +5220,11 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..c31438cd9b3d97006766b1c0eb540f0e
 +                    live.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
 +                    let presence=ClientPresence(live.clone());
 +                    let stop=stop.clone();
++                    let files=self.files.clone();
 +                    clients.spawn(async move{
 +                        let first=tokio::time::timeout(super::TIMEOUT,read(&mut socket)).await;
 +                        match first {
++                            Ok(Ok(Message::File(request)))=>{let _presence=presence;if let Some(files)=files{files.serve(socket,request).await;}else{let _=write(&mut socket,&Message::Failure("File service unavailable".into())).await;}},
 +                            Ok(Ok(Message::Disconnect))=>{drop(presence);let _=stop.send((socket,false)).await;},
 +                            Ok(Ok(Message::Recover))=>{drop(presence);let _=stop.send((socket,true)).await;},
 +                            Ok(Ok(first))=>{let _presence=presence;let _=serve_first(socket,first,t,opening,active,output,Some(registry)).await;},
@@ -4690,8 +5373,16 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..c31438cd9b3d97006766b1c0eb540f0e
 +        }
 +        _ => {}
 +    }
-+    let is_execution=matches!(first,Message::OpenExec);
-+    let first=if is_execution{Message::Open{session:None,cols:160,rows:40}}else{first};
++    let is_execution = matches!(first, Message::OpenExec);
++    let first = if is_execution {
++        Message::Open {
++            session: None,
++            cols: 160,
++            rows: 40,
++        }
++    } else {
++        first
++    };
 +    let Message::Open {
 +        session,
 +        cols,
@@ -4765,7 +5456,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..c31438cd9b3d97006766b1c0eb540f0e
          let _reader=super::Abort(tokio::spawn(async move{loop{
              let message=read(&mut r).await;let failed=message.is_err();
              if tx.send(message).await.is_err() || failed{break}
-@@ -71,82 +473,980 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
+@@ -71,82 +496,1004 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
              },
          }}Ok(())
      }.await;
@@ -4825,11 +5516,35 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..c31438cd9b3d97006766b1c0eb540f0e
 +    rx: mpsc::Receiver<super::Packet>,
 +    path: &Path,
 +    registry: lifecycle::Registry,
++    file_registry: file_ipc::Registry,
 +) -> Result<(), String> {
-+    let (t, mut events) = Terminal::new(io, rx);
++    let (terminal_tx, terminal_rx) = mpsc::channel(256);
++    let (file_tx, file_rx) = mpsc::channel(256);
++    let mut rx = rx;
++    let router = super::Abort(tokio::spawn(async move {
++        while let Some((channel, bytes)) = rx.recv().await {
++            let sender = if channel == super::FILE {
++                &file_tx
++            } else {
++                &terminal_tx
++            };
++            match sender.try_send((channel, bytes)) {
++                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
++                Err(mpsc::error::TrySendError::Full(_)) => break,
++            }
++            if file_tx.is_closed() && terminal_tx.is_closed() {
++                break;
++            }
++        }
++    }));
++    file_registry.set_router(router);
++    let (files, _progress) = super::files::Files::new(io.clone(), file_rx);
++    let files = file_ipc::Service::new(files);
++    file_registry.set(files.clone());
++    let (t, mut events) = Terminal::new(io, terminal_rx);
 +    let t = Arc::new(t);
 +    t.check_env().await?;
-+    let server = Server::at(path)?;
++    let server = Server::at(path)?.with_files(files);
 +    let (output, _) = broadcast::channel(256);
 +    let sender = output.clone();
 +    let mut relay = super::Abort(tokio::spawn(async move {
@@ -5123,6 +5838,10 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..c31438cd9b3d97006766b1c0eb540f0e
 -                tasks.push(tokio::spawn(serve(server,t,opening,active,events)));
 -                write(&mut client,&Message::Open{session:None,cols:80,rows:24}).await.unwrap();
 -                let Message::Ready(id)=read(&mut client).await.unwrap()else{panic!()};clients.push((client,id));
+-            }
+-            let(mut first,id)=clients.remove(0);write(&mut first,&Message::Close).await.unwrap();
+-            assert_eq!(closes.recv().await.unwrap(),id);tasks.remove(0).await.unwrap().unwrap();
+-            let(mut second,id)=clients.remove(0);
 +            let opening = Arc::new(Mutex::new(()));
 +            let active: Sessions = Default::default();
 +            let mut clients = Vec::new();
@@ -5152,10 +5871,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..c31438cd9b3d97006766b1c0eb540f0e
 +                    panic!()
 +                };
 +                clients.push((client, id));
-             }
--            let(mut first,id)=clients.remove(0);write(&mut first,&Message::Close).await.unwrap();
--            assert_eq!(closes.recv().await.unwrap(),id);tasks.remove(0).await.unwrap().unwrap();
--            let(mut second,id)=clients.remove(0);
++            }
 +            let (mut first, id) = clients.remove(0);
 +            write(&mut first, &Message::Close).await.unwrap();
 +            assert_eq!(closes.recv().await.unwrap(), id);
@@ -5804,10 +6520,26 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..c31438cd9b3d97006766b1c0eb540f0e
      }
  }
 diff --git a/src/viewer/tools/tests.rs b/src/viewer/tools/tests.rs
-index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..c5e69bf65e2268bdbf9dbb69d4dc49edc0c73b55 100644
+index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..666124ffcb100fbb2ecaba025a323d2ac6761e9d 100644
 --- a/src/viewer/tools/tests.rs
 +++ b/src/viewer/tools/tests.rs
-@@ -192,3 +192,292 @@ async fn terminal_kill_acknowledgement_and_empty_refresh(){
+@@ -3,11 +3,13 @@ use tokio::io::{AsyncReadExt,AsyncWriteExt};
+ struct Mock(mpsc::Sender<Packet>);
+ #[async_trait::async_trait]
+ impl Send for Mock {async fn send(&self,c:usize,b:Vec<u8>)->Result<(),String>{self.0.send((c,b)).await.map_err(|_|"Mock closed".into())}}
+-fn pair()->(Transport,mpsc::Receiver<Packet>,mpsc::Sender<Packet>,mpsc::Receiver<Packet>){let(tx,out)=mpsc::channel(256);let(input,rx)=mpsc::channel(256);(Transport(Arc::new(Mock(tx))),rx,input,out)}
++pub(super) fn pair()->(Transport,mpsc::Receiver<Packet>,mpsc::Sender<Packet>,mpsc::Receiver<Packet>){let(tx,out)=mpsc::channel(256);let(input,rx)=mpsc::channel(256);(Transport(Arc::new(Mock(tx))),rx,input,out)}
+ struct Temp(std::path::PathBuf);
+ impl Temp {fn new()->Self{let p=std::env::temp_dir().join(format!("uu-tools-test-{}",wire::uuid()));std::fs::create_dir(&p).unwrap();Self(p)}}
+ impl Drop for Temp {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+-fn host_files()->(files::Files,mpsc::Receiver<files::Progress>,tokio::task::JoinHandle<()>,tokio::task::JoinHandle<()>){
++/// Use the real host file protocol against test-owned filesystem paths; only
++/// the WebRTC channels are replaced with ordered in-memory packet queues.
++pub(super) fn host_files()->(files::Files,mpsc::Receiver<files::Progress>,tokio::task::JoinHandle<()>,tokio::task::JoinHandle<()>){
+     let(io,rx,input,mut out)=pair();let(tx,mut host)=mpsc::unbounded_channel();
+     let session=crate::file_trans::FileSession::new(tx,Arc::new(std::sync::atomic::AtomicU64::new(1)));
+     let server=tokio::spawn(async move{while let Some((c,b))=out.recv().await{assert_eq!(c,CONTROL);assert!(session.handle(&decode_wire(&b).unwrap()));}});
+@@ -192,3 +194,292 @@ async fn terminal_kill_acknowledgement_and_empty_refresh(){
      });
      t.kill(42).await.unwrap();assert!(t.list_sessions().await.unwrap().is_empty());host.await.unwrap();
  }
@@ -6101,7 +6833,7 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..c5e69bf65e2268bdbf9dbb69d4dc49ed
 +    assert!(out.recv().await.is_none(),"the local detach key must not be sent as STDIN");
 +}
 diff --git a/src/viewer_main.rs b/src/viewer_main.rs
-index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..a876cd200c1e9147c6714dcf42c23f1d39fe2835 100644
+index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..c9e4d44253092c0bd12be1cb1287aa06aa5a8248 100644
 --- a/src/viewer_main.rs
 +++ b/src/viewer_main.rs
 @@ -15,7 +15,7 @@ use viewer::clipboard;
@@ -6113,14 +6845,14 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..a876cd200c1e9147c6714dcf42c23f1d
  const DEFAULT_SHAPE:&str=r#"{"capture_type":1,"platform":3,"client_version":"4.42.0","width":1920,"height":1080,"fps":60,"chroma":1,
   "decoders":[{"fps":60,"codec":1,"width":3840,"height":2160,"chroma":1}],"display_modes":[[1920,1080,60]],
   "displays":[{"id":1,"fps":60,"type":0,"hdr":0}],
-@@ -26,12 +26,59 @@ async fn main() {
+@@ -26,12 +26,64 @@ async fn main() {
      // Do not inherit broad RUST_LOG filters that could expose third-party wire diagnostics.
      let args:Vec<String>=std::env::args().skip(1).collect();
      // The terminal tool owns the TTY: diagnostics would interleave with the remote shell's screen.
 -    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"terminal"|"terminal-local")){log::LevelFilter::Off}else{log::LevelFilter::Info};
 -    env_logger::Builder::new().filter_level(log::LevelFilter::Off).filter_module("uuremote_viewer",level).init();
 -    match run(&args).await {Ok(())=>{},Err(error)=>{eprintln!("{error}");std::process::exit(2)}}
-+    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"terminal-exec-local"|"terminal"|"terminal-local"|"terminal-ssh-local"|"terminal-route-local"|"device-list-json"|"terminal-list"|"terminal-kill"|"terminal-server")){log::LevelFilter::Off}else{log::LevelFilter::Info};
++    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"files-local"|"terminal-exec-local"|"terminal"|"terminal-local"|"terminal-ssh-local"|"terminal-route-local"|"device-list-json"|"terminal-list"|"terminal-kill"|"terminal-server")){log::LevelFilter::Off}else{log::LevelFilter::Info};
 +    let mut logger=env_logger::Builder::new();
 +    logger.filter_level(log::LevelFilter::Off).filter_module("uuremote_viewer",level);
 +    // Opt-in terminal diagnostics use an explicit module allowlist. Never enable
@@ -6166,6 +6898,11 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..a876cd200c1e9147c6714dcf42c23f1d
 +
  async fn run(args:&[String])->Result<(),String> {
      match args.first().map(String::as_str) {
++        Some("files-local") if args.len()==2=>{
++            let request=viewer::tools::file_ipc::ClientRequest::load()?;
++            let status=viewer::tools::file_ipc::client(std::path::Path::new(&args[1]),request).await;
++            std::process::exit(status);
++        },
 +        Some("terminal-exec-local") if args.len()==2=>{
 +            let request=viewer::tools::execution::Request::load()?;
 +            let json=request.json;
@@ -6176,7 +6913,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..a876cd200c1e9147c6714dcf42c23f1d
          None|Some("--help"|"help")=>{println!("{HELP}");Ok(())},
          Some("login") if args.len()==1 || (args.len()==2 && args[1]=="--no-gui")=> {
              let executable=std::env::current_exe().map_err(|_|"Cannot locate companion login binary")?.with_file_name("uuremote-server");
-@@ -39,6 +86,30 @@ async fn run(args:&[String])->Result<(),String> {
+@@ -39,6 +91,30 @@ async fn run(args:&[String])->Result<(),String> {
          }
          #[cfg(uu_gtk)]
          Some("ui") if args.len()==1=> viewer::ui::run(credentials).await,
@@ -6207,7 +6944,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..a876cd200c1e9147c6714dcf42c23f1d
          Some("devices-shape") if args.len()==2=> {
              let method=match args[1].as_str(){"GET"=>reqwest::Method::GET,"POST"=>reqwest::Method::POST,_=>return Err("Device list method must be GET or POST".into())};
              println!("{}",api()?.devices_shape(method).await.map_err(|e|e.to_string())?);
-@@ -63,11 +134,18 @@ async fn run(args:&[String])->Result<(),String> {
+@@ -63,11 +139,18 @@ async fn run(args:&[String])->Result<(),String> {
          }
          Some("power")=>power_command(args).await,
          Some("type")=>type_command(args).await,
@@ -6227,7 +6964,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..a876cd200c1e9147c6714dcf42c23f1d
          Some("assist") if args.len()==2=> {
              let code=viewer::assist::read_code(std::io::stdin().lock())?;
              desktop_command(&["connect".into(),args[1].clone(),"false".into(),"-".into(),"echo".into(),"legacy".into()],Some(code)).await.map_err(|e|crate::tr!("协助连接失败：{e}","Assistance connection failed: {e}"))
-@@ -218,7 +296,7 @@ mod cli_tests {
+@@ -218,7 +301,7 @@ mod cli_tests {
      use super::*;
      #[tokio::test]
      async fn invalid_commands_never_fall_through_to_login_or_host_service() {
@@ -6236,7 +6973,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..a876cd200c1e9147c6714dcf42c23f1d
              assert!(run(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).await.is_err());
          }
      }
-@@ -256,9 +334,33 @@ mod cli_tests {
+@@ -256,9 +339,33 @@ mod cli_tests {
      }
  }
  
@@ -6271,7 +7008,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..a876cd200c1e9147c6714dcf42c23f1d
      #[cfg(not(uu_gtk))] if args[0].ends_with("-ui"){return Err("Tool windows require the GTK build".into())}
      let ports=if args[0]=="portmap"{Some((args[2].parse::<u16>().map_err(|_|"Invalid local port")?,args[4].parse::<u16>().map_err(|_|"Invalid target port")?))}else{None};
      if ports.is_some_and(|(_,port)|port==0) || (args[0]=="portmap" && args[3].trim().is_empty()){return Err("Invalid forwarding target".into())}
-@@ -266,27 +368,95 @@ async fn tool_command(args:&[String])->Result<(),String>{
+@@ -266,27 +373,98 @@ async fn tool_command(args:&[String])->Result<(),String>{
      shape.capture_type=capture;shape.feature_flag.clear();
      if capture!=5{shape.decoders.clear();shape.display_modes.clear();shape.displays.clear();shape.codecs.clear();}
      let creds=credentials()?;let api=Api::new(auth::UUAuthClient::new(creds.clone()),auth::BASE_URL);
@@ -6285,6 +7022,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..a876cd200c1e9147c6714dcf42c23f1d
      let options=Options{timeout:Duration::from_secs(12),legacy_prefix:true,ready_policy:ReadyPolicy::EchoOnly,clipboard:clipboard::Bridge::new(false)};
      let mut session=Session::open(&room,&shape,&creds.device_id,&creds.client_id,options,Default::default()).await?;
 +    let cleanup=viewer::tools::lifecycle::Cleanup::default();
++    let file_registry=viewer::tools::file_ipc::Registry::default();
      let result=async{
          let(io,rx)=viewer::tools::attach(&session.peer)?;
 -        let ready=async{
@@ -6308,7 +7046,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..a876cd200c1e9147c6714dcf42c23f1d
 +            match args[0].as_str(){"terminal"=>viewer::tools::cli::terminal(io,rx,terminal_session,cleanup.clone()).await,
 +            "terminal-list"=>viewer::tools::cli::terminal_manage(io,rx,&[]).await,
 +            "terminal-kill"=>viewer::tools::cli::terminal_manage(io,rx,&terminal_kill).await,"files"=>viewer::tools::cli::files(io,rx,&args[2..]).await,
-+            "terminal-server"=>viewer::tools::terminal_ipc::headless(io,rx,std::path::Path::new(&args[2]),registry.clone()).await,
++            "terminal-server"=>viewer::tools::terminal_ipc::headless(io,rx,std::path::Path::new(&args[2]),registry.clone(),file_registry.clone()).await,
              #[cfg(uu_gtk)] "terminal-ui"=>viewer::tools_ui::terminal(io,rx,&args[1],&args[2]).await,
              #[cfg(uu_gtk)] "files-ui"=>viewer::tools_ui::files(io,rx,&args[2]).await,
              #[cfg(uu_gtk)] "portmap-ui"=>viewer::tools_ui::portmap(io,rx,&args[2]).await,
@@ -6337,6 +7075,8 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..a876cd200c1e9147c6714dcf42c23f1d
 +    // The terminal future has now been dropped and restored its TTY. Cleanup
 +    // still owns the protocol worker, so even an outer signaling error cannot
 +    // skip KILL for the remote shell created by this invocation.
++    let files_cleaned=file_registry.finish().await;
++    let result=if files_cleaned{result}else{Err("文件传输清理未确认 / File transfer cleanup unconfirmed".into())};
 +    let mut cleanups=vec![cleanup];
 +    cleanups.extend(registry.entries());
 +    let mut pending=Vec::new();

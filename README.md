@@ -63,6 +63,23 @@ uu exec linux-via-windows --command 'id -un' --json
 
 管道脚本最多 64 KiB（UTF-8），参数内脚本 / argv 总计最多 16 KiB，较大脚本请用 `--stdin`。脚本和中间编码仅在内存与终端协议中传递，不另存脚本文件。每次执行创建自己的临时会话，完成、超时或取消均等待远端清理；已有附件会话受到原来的保护。
 
+## 文件上传下载
+
+目录查询和单文件传输复用同一个 UU 后台，不创建终端，也不额外加入信令房间：
+
+```sh
+uu ls windows 'C:\Windows\Temp' --json
+uu put windows ./archive.tar 'C:\Windows\Temp\archive.tar'
+uu get windows 'C:\Windows\Temp\archive.tar' ./download.tar
+uu put linux ./archive.tar /home/user/archive.tar
+```
+
+三个命令都要求明确的目标与路径，支持 `--json` 和 `--timeout SECONDS`（默认 300 秒）。带空格的路径加引号；`--` 后的路径按原样处理。当前 `put` / `get` 限定单文件，目标需要提供 UU 文件协议；SSH 跳板路线尚未接入文件传输。
+
+已有目标拒绝覆盖。下载在同目录的私有暂存位置接收，完成后独占发布；其他进程在传输期间新建的目标文件也会保留。上传先查询远端目录，发现同名文件即拒绝；远端协议缺少原子独占创建，因此远端的同时写入仍存在竞态。
+
+SIGINT / SIGTERM / SIGHUP 或超时会取消所属传输并等待清理确认，退出码分别为 130 / 124。JSON 包含 `ok`、`cancelled`、`timed_out`、`cleanup_confirmed`、`entries` 和 `error`。取消未获确认时退出 1，文件通道停止接受新任务，需结束空闲连接后重连。每个连接串行处理文件任务，另一个文件任务立即收到忙碌提示；终端可以同时使用。
+
 ## 保存目标别名
 
 复制模板并填写设备 ID：

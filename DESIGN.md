@@ -18,6 +18,9 @@ UU 设备 ID 来自账号设备列表。它不同于终端的 `session_id`，也
 
 ```text
 uu exec [TARGET] [OPTIONS] -- PROGRAM [ARGS...]
+uu ls TARGET REMOTE [--json]
+uu put TARGET LOCAL REMOTE [--json]
+uu get TARGET REMOTE LOCAL [--json]
 uu devices [--json]
 uu targets [--json]
 uu connect [TARGET]
@@ -106,6 +109,14 @@ A、B 可以分别是 macOS、Windows 或 Linux；是否可用取决于两端是
 非交互前台不读取 TTY，也不创建本地 PTY。脚本管道、信号和超时均有独立取消路径；单独的完整帧读取任务持续处理 IPC，避免中途取消 `read_exact` 后把残余数据错当成清理回复。关闭请求以后继续等待 `Closed`，不以客户端进程退出代替远端确认。前台异常退出时，后台仍负责已登记会话。
 
 结果明确标为 `merged_terminal`：文本去掉终端转义，原始字节可用 base64 获取，但不声明 stdout / stderr 分离或任意终端应用的逐字节透明性。输入与输出有独立大小限制，不进入诊断日志或恢复记录。SSH 路线在 Windows 启动原有 SSH 客户端，强制主机密钥验证及批处理认证，并申请远端 PTY，使关闭所属 Windows 会话后 SSH 挂断可以传到 Linux。
+
+## 共享文件传输
+
+后台将同一 WebRTC peer 的 CONTROL / BINARY 与 FILE 消息分给终端和文件工作者。Windows 实机确认 `capture_type=8` 的连接能够处理 FTP 请求，文件操作无需再建信令连接。路由器由外层清理注册表持有，终端或文件操作被取消后仍保持收包，直到双方清理完成；队列溢出明确结束传输，不无限积压内存。
+
+文件通道只有一个接收游标，因此使用独占任务槽。并行文件请求直接拒绝，不会取消已有传输。IPC 客户端 EOF、Close 或整个后台关闭都会通知当前任务，文件工作者独立存活，先结束远端窗口，再返回 `FileDone`。上传取消匹配远端完成回复；下载取消持续拒绝未完成块直到任务结束。无法确认时标记通道不可复用。
+
+下载使用 0700 暂存目录和 0600 文件，通过同文件系统 hard link 独占提交单文件，不覆盖竞态创建的目标；失败移除本任务暂存。上传的远端同名检查不是原子独占创建，协议现有限制在说明中明确列出。不把任务结束或本地文件关闭当作远端确认，也不把远端删除权限视为天然可用。
 
 ## 持久归属与恢复
 

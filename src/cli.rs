@@ -5,6 +5,10 @@ use std::path::PathBuf;
 pub const HELP: &str = "uu — 通过 UU 连接远端终端 / Remote terminals over UU\n\n\
   uu exec [TARGET] [OPTIONS] -- PROGRAM [ARGS...]  非交互执行 / Execute without a local TTY\n\
     --command SCRIPT | --stdin, --shell auto|sh|powershell|pwsh|cmd, --timeout SECONDS, --json\n\
+  uu ls TARGET REMOTE [--json]       查看远端目录 / List remote directory\n\
+  uu put TARGET LOCAL REMOTE         上传单文件 / Upload one file\n\
+  uu get TARGET REMOTE LOCAL         下载单文件 / Download one file\n\
+    --timeout SECONDS, --json\n\
   uu devices [--json]                 查看 UU 设备 / Discover UU devices\n\
   uu targets [--json]                 查看命名目标 / Show configured destinations\n\
   uu connect [TARGET]                 连接目标终端 / Connect to a target\n\
@@ -43,8 +47,30 @@ pub enum Action {
 
     Exec(ExecOptions),
 
+    File(FileOptions),
+
     /// Compatibility only: select the old Linux-through-Windows destination.
     LegacySsh(bool),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum FileKind {
+    List,
+
+    Put,
+
+    Get,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct FileOptions {
+    pub kind: FileKind,
+
+    pub source: String,
+
+    pub destination: Option<String>,
+
+    pub timeout: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -112,6 +138,12 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     }
     if args.get(first).is_some_and(|word| word == "exec") {
         return parse_exec(args, first);
+    }
+    if args
+        .get(first)
+        .is_some_and(|word| ["ls", "put", "get"].contains(&word.as_str()))
+    {
+        return parse_file(args, first);
     }
     let mut words = Vec::new();
     let (mut config, mut device, mut json) = (None, None, false);
@@ -212,6 +244,82 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         json,
         legacy_device: device,
         legacy_terminal,
+    })
+}
+
+/// File commands require an explicit destination target. `--` protects paths
+/// beginning with dashes from interpretation as launcher options.
+fn parse_file(args: &[String], command_index: usize) -> Result<Options, String> {
+    let mut config = None;
+    let mut json = false;
+    let mut timeout = None;
+    let mut words = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        if index == command_index {
+            index += 1;
+            continue;
+        }
+        match args[index].as_str() {
+            "--" => {
+                words.extend_from_slice(&args[index + 1..]);
+                break;
+            }
+            "--json" => {
+                if json {
+                    return Err(HELP.into());
+                }
+                json = true;
+            }
+            "--config" | "--timeout" => {
+                let flag = &args[index];
+                index += 1;
+                let value = args.get(index).ok_or(HELP)?.clone();
+                let duplicate = if flag == "--config" {
+                    config.replace(PathBuf::from(value)).is_some()
+                } else {
+                    timeout.replace(value).is_some()
+                };
+                if duplicate {
+                    return Err(HELP.into());
+                }
+            }
+            value if !value.starts_with('-') => words.push(value.into()),
+            _ => return Err(HELP.into()),
+        }
+        index += 1;
+    }
+    let kind = match args[command_index].as_str() {
+        "ls" => FileKind::List,
+        "put" => FileKind::Put,
+        _ => FileKind::Get,
+    };
+    let expected = if kind == FileKind::List { 2 } else { 3 };
+    if words.len() != expected
+        || words
+            .iter()
+            .any(|value| value.is_empty() || value.len() > 32768 || value.contains('\0'))
+    {
+        return Err(HELP.into());
+    }
+    let timeout = timeout
+        .map_or(Ok(300), |value| value.parse::<u64>())
+        .map_err(|_| "Invalid file timeout")?;
+    if !(1..=86400).contains(&timeout) {
+        return Err("文件超时无效 / Invalid file timeout".into());
+    }
+    Ok(Options {
+        action: Action::File(FileOptions {
+            kind,
+            source: words[1].clone(),
+            destination: words.get(2).cloned(),
+            timeout,
+        }),
+        target: Some(words[0].clone()),
+        config,
+        json,
+        legacy_device: None,
+        legacy_terminal: false,
     })
 }
 
@@ -399,6 +507,32 @@ mod tests {
                 .action,
             Action::Cleanup(CleanupMode::Forget(record.into()))
         );
+    }
+
+    /// Positional file paths stay literal after `--`; target and timeout are
+    /// validated before opening any connection or touching the remote filesystem.
+    #[test]
+    fn file_operations_preserve_paths_and_reject_ambiguous_requests() {
+        let options =
+            parse(&["put", "pc", "local file", "C:\\Temp\\雪.bin", "--json"].map(str::to_owned))
+                .unwrap();
+        assert_eq!(options.target.as_deref(), Some("pc"));
+        let Action::File(file) = options.action else {
+            panic!()
+        };
+        assert_eq!(file.kind, FileKind::Put);
+        assert_eq!(file.destination.as_deref(), Some("C:\\Temp\\雪.bin"));
+        let args = ["get", "--", "pc", "--help", "local"].map(str::to_owned);
+        assert!(!wants_help(&args));
+        assert!(parse(&args).is_ok());
+        for words in [
+            vec!["ls", "pc"],
+            vec!["put", "pc", "one"],
+            vec!["get", "pc", "a", "b", "--timeout", "0"],
+            vec!["ls", "pc", "x", "--json", "--json"],
+        ] {
+            assert!(parse(&words.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_err());
+        }
     }
 
     /// Program arguments after `--` are literal, even when they look like the

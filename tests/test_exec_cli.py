@@ -26,7 +26,7 @@ FRONTEND = ROOT / "bin/uu"
 class Remote:
     """A private IPC endpoint executes only this test's sh process group."""
 
-    def __init__(self, fragment=False):
+    def __init__(self, fragment=False, reject_open=False):
         self.device = uuid.uuid4().hex[:16]
         directory = Path(LOCAL_TMP) / f"uu-headless-{os.geteuid()}"
         directory.mkdir(mode=0o700, exist_ok=True)
@@ -39,6 +39,7 @@ class Remote:
         self.executing = threading.Event()
         self.closed = threading.Event()
         self.fragmented = threading.Event()
+        self.reject_open = reject_open
         self.fragment = fragment
         self.operations = []
         self.child = None
@@ -63,12 +64,15 @@ class Remote:
                     first = read_frame(connection)
                     self.operations.append(first if isinstance(first, str) else "request")
                     if first == 'Features':
-                        write_frame(connection, {'Capabilities': {'protocol_version': 1, 'exec': True, 'files': True}})
+                        write_frame(connection, {'Capabilities': {'protocol_version': 1, 'exec': True, 'files': True, 'remove_file': True}})
                         continue
                     if first == "Ping":
                         write_frame(connection, {"Pong": 1})
                         continue
                     assert first == "OpenExec"
+                    if self.reject_open:
+                        write_frame(connection, {"OpenExecFailed": {"cleanup_confirmed": True, "owned": None}})
+                        continue
                     write_frame(connection, {"ReadyExec": {"session": 9, "owned": 9, "shell": "sh"}})
                     bootstrap = read_frame(connection)
                     assert "Input" in bootstrap
@@ -133,6 +137,17 @@ class ExecCliTests(unittest.TestCase):
         result = subprocess.run([str(FRONTEND), "exec", remote.device, "--json", *arguments],
                                 input=input, capture_output=True, text=True, timeout=10)
         return result, json.loads(result.stdout)
+
+    def test_rejected_open_does_not_claim_a_cleanup_failure_or_send_script(self):
+        """A busy broker can reject before creation and explicitly confirm cleanup."""
+        with Remote(reject_open=True) as remote:
+            result, report = self.invoke(remote, "--command", "echo must_not_run")
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(report['error'], 'execution_open_rejected')
+            self.assertTrue(report['cleanup_confirmed'])
+            self.assertIsNone(report['session_id'])
+            self.assertNotIn('Close', remote.operations)
+            self.assertIsNone(remote.child)
 
     def test_piped_unicode_script_preserves_output_and_nonzero_status(self):
         """No local TTY is allocated; source travels through stdin and code 37 survives."""

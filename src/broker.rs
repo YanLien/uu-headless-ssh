@@ -203,6 +203,14 @@ pub(crate) fn require_feature(socket: &Path, feature: &str) -> Result<(), String
     }
 }
 
+/// A fresh sign-in may replace account identity. Keep the account-wide lock
+/// inherited until the login process exits, including its human confirmation.
+pub(crate) fn login_lock() -> Result<File, String> {
+    let directory = crate::platform::runtime_directory();
+    private_directory(&directory)?;
+    connection_lock(&directory.join("login-reservation"))
+}
+
 /// Inspection neither creates runtime paths/locks nor opens a UU connection.
 pub(crate) fn status(device: &str) -> Result<Value, String> {
     let directory = crate::platform::runtime_directory();

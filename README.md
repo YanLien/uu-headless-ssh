@@ -25,7 +25,7 @@ python3 scripts/build.py --install
 
 默认构建 release 优化版本，在 `~/.local/bin/uu` 安装短入口。该目录需要在 `PATH` 中。已有同名第三方命令时安装会停止，不替换它；也可以直接用仓库内 `./bin/uu`。
 
-macOS 默认复用官方 App 的本机登录。Linux 需要已有兼容 UU 客户端的本机登录文件，默认读取 `$XDG_CONFIG_HOME/uuremote/config.json`，未设置 XDG 路径时读取 `~/.config/uuremote/config.json`。本项目尚未提供 Linux 首次登录入口，不要把目标路线的 `config.json` 当成登录文件。
+macOS 默认复用官方 App 的本机登录；`uu login` 会只读检查该登录是否可用。Linux 可在自己的交互终端运行 `uu login`，用 UU 手机 App 扫码并确认，凭据仅保存到本机私有登录文件。程序不打开图形窗口、不探测屏幕，也不向重定向输出展示登录码。Linux 默认读取 `$XDG_CONFIG_HOME/uuremote/config.json`，未设置 XDG 路径时读取 `~/.config/uuremote/config.json`。已有兼容客户端的本机登录可直接复用；目标路线的 `config.json` 与登录文件用途不同。
 
 也可以用 `UU_HEADLESS_AUTH_CONFIG=/path/to/auth.json` 指向本机现有登录。文件必须属于当前用户、不可为符号链接、权限为 `600`，包含 `user_id`、`device_id`、`client_id`、`token`、`csrf` 字符串，`system_id` 可缺省。程序只读取，不复制凭据，也不输出令牌。
 
@@ -69,12 +69,15 @@ uu exec linux-via-windows --command 'id -un' --json
 
 ```sh
 uu ls windows 'C:\Windows\Temp' --json
-uu put windows ./archive.tar 'C:\Windows\Temp\archive.tar'
-uu get windows 'C:\Windows\Temp\archive.tar' ./download.tar
+uu put windows ./archive.tar 'C:\Users\Public\Downloads\archive.tar'
+uu get windows 'C:\Users\Public\Downloads\archive.tar' ./download.tar
+uu rm windows 'C:\Users\Public\Downloads\archive.tar'
 uu put linux ./archive.tar /home/user/archive.tar
 ```
 
-三个命令都要求明确的目标与路径，支持 `--json` 和 `--timeout SECONDS`（默认 300 秒）。带空格的路径加引号；`--` 后的路径按原样处理。当前 `put` / `get` 限定单文件，目标需要提供 UU 文件协议；SSH 跳板路线尚未接入文件传输。
+这些命令都要求明确的目标与路径，支持 `--json` 和 `--timeout SECONDS`（默认 300 秒）。带空格的路径加引号；`--` 后的路径按原样处理。当前 `put` / `get` / `rm` 限定单文件，`rm` 不递归删除目录；目标需要提供 UU 文件协议；SSH 跳板路线尚未接入文件传输。
+
+文件权限由远端 UU 文件服务决定；后续用 Shell 或 scp 读取时还需要对应 Shell 用户有权限，Windows 中转可选择该用户的临时目录。
 
 已有目标拒绝覆盖。下载在同目录的私有暂存位置接收，完成后独占发布；其他进程在传输期间新建的目标文件也会保留。上传先查询远端目录，发现同名文件即拒绝；远端协议缺少原子独占创建，因此远端的同时写入仍存在竞态。
 

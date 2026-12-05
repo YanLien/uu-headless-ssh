@@ -74,6 +74,42 @@ fn linux_login_path() -> Result<PathBuf, String> {
     Ok(base.join("uuremote/config.json"))
 }
 
+/// First sign-in needs an empty/partial local identity file, so it must not use
+/// Login::discover, whose credential validation intentionally rejects that case.
+pub fn first_login_command(root: &Path) -> Result<Command, String> {
+    let path = std::env::var_os("UU_HEADLESS_AUTH_CONFIG")
+        .map(PathBuf::from)
+        .map_or_else(linux_login_path, Ok)?;
+    if !path.is_absolute() {
+        return Err("登录文件需要绝对路径 / Login file requires an absolute path".into());
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            use std::os::unix::fs::MetadataExt;
+            if !metadata.is_file()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.mode() & 0o077 != 0
+            {
+                return Err("登录文件必须是当前用户的私有普通文件 / Login file must be a private regular file owned by the current user".into());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("无法检查登录文件 / Cannot inspect login file".into()),
+    }
+    let mut command = Command::new(root.join("bin/uuremote-viewer"));
+    for key in AUTH_ENV {
+        command.env_remove(key);
+    }
+    command
+        .args(["login", "--no-gui"])
+        .env("UU_CONFIG", path)
+        .env("UU_LOGIN_WINDOW", "0")
+        .env("RUST_LOG", "off")
+        .env_remove("UU_LOGIN_QR_PNG")
+        .env_remove("UU_TERMINAL_DIAGNOSTICS");
+    Ok(command)
+}
+
 impl Login {
     /// An explicit auth file works on either supported Unix controller. macOS
     /// otherwise reuses the official login; Linux reuses its native UU config.

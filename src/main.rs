@@ -107,6 +107,34 @@ fn sessions(rows: &[Value], json: bool) {
 
 fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> {
     platform::supported()?;
+    if options.action == Action::Login {
+        if cfg!(target_os = "macos") {
+            let devices = catalog::devices(root)?;
+            println!(
+                "{}",
+                json!({"ok":true,"source":"existing_local_login","device_count":devices.as_array().map_or(0,Vec::len)})
+            );
+            return Ok(());
+        }
+        if unsafe { libc::isatty(0) } != 1 || unsafe { libc::isatty(1) } != 1 {
+            return Err("请在自己的交互终端运行 uu login，登录码不可写入日志 / Run uu login in your own interactive terminal; login codes must not be captured in logs".into());
+        }
+        let lock = broker::login_lock()?;
+        platform::ensure_connection_available()?;
+        let fd = lock.as_raw_fd();
+        let mut command = platform::first_login_command(root)?;
+        command.env("UU_CONNECTION_LOCK_FD", fd.to_string());
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let _ = command.exec();
+        return Err("无法启动登录 / Cannot start sign-in".into());
+    }
     if options.action == Action::Connections {
         println!("{}", broker::connections()?);
         return Ok(());
@@ -219,6 +247,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
             }
         };
         let request = match file.kind {
+            FileKind::Remove => json!({"operation":"remove_file","remote":file.source}),
             FileKind::List => json!({"operation":"list","remote":file.source}),
             FileKind::Put => {
                 json!({"operation":"put","local":local_path(&file.source,true)?,"remote":file.destination})
@@ -236,7 +265,14 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
     let socket = broker::ensure(root, &route.device)?;
     match &options.action {
         Action::Exec(_) => broker::require_feature(&socket, "exec")?,
-        Action::File(_) => broker::require_feature(&socket, "files")?,
+        Action::File(file) => broker::require_feature(
+            &socket,
+            if file.kind == FileKind::Remove {
+                "remove_file"
+            } else {
+                "files"
+            },
+        )?,
         _ => {}
     }
     let mut command = Command::new(executable);
@@ -340,7 +376,8 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
         | Action::Disconnect
         | Action::Cleanup(_)
         | Action::Status
-        | Action::Connections => {
+        | Action::Connections
+        | Action::Login => {
             unreachable!("handled before connection")
         }
     }

@@ -21,6 +21,7 @@ uu exec [TARGET] [OPTIONS] -- PROGRAM [ARGS...]
 uu ls TARGET REMOTE [--json]
 uu put TARGET LOCAL REMOTE [--json]
 uu get TARGET REMOTE LOCAL [--json]
+uu rm TARGET REMOTE [--json]
 uu devices [--json]
 uu targets [--json]
 uu connect [TARGET]
@@ -87,7 +88,7 @@ A、B 可以分别是 macOS、Windows 或 Linux；是否可用取决于两端是
 
 `uu` 是 `uu-headless` 的短入口。启动器完成目标解析后通过 `exec` 变为 Rust 终端客户端，不增加一层 PTY。共享后台和本地终端客户端由同一个协议二进制提供不同运行模式。
 
-登录来源由 `src/platform.rs` 选择：macOS 默认调用预编译 Swift 辅助程序，在内存中读取官方 App 登录并传给子进程；Linux 读取本机现有兼容客户端的私有登录文件，清除可覆盖账号的继承环境变量。`UU_HEADLESS_AUTH_CONFIG` 可以显式选择私有登录文件，文件校验失败时不会启动网络进程。两种方式均不通过本地终端 IPC 传递凭据，不写第二份令牌文件。Linux 的首次登录流程尚未包装进公共命令。
+登录来源由 `src/platform.rs` 选择：macOS 默认调用预编译 Swift 辅助程序，在内存中读取官方 App 登录并传给子进程；Linux 读取本机现有兼容客户端的私有登录文件，清除可覆盖账号的继承环境变量。`UU_HEADLESS_AUTH_CONFIG` 可以显式选择私有登录文件，文件校验失败时不会启动网络进程。两种方式均不通过本地终端 IPC 传递凭据，不写第二份令牌文件。Linux 的 `uu login` 在本人交互终端复用上游已验证的设备初始化和扫码确认流程；登录期间持有身份连接锁，保存采用私有随机暂存、同步与原子替换，保留原有设备身份。终端模式只使用名义屏幕元数据，不调用捕获模块，不导出登录码图片。
 
 解析后的跳转参数通过继承的匿名描述符传给客户端，不创建临时路线文件。macOS 的运行目录保持 `/private/tmp/uu-headless-UID`，Linux 使用 `/tmp/uu-headless-UID`，目录、锁和 socket 均检查当前用户及私有权限。
 

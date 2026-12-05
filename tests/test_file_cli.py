@@ -37,7 +37,7 @@ class FileRemote(Remote):
                     first = read_frame(connection)
                     self.operations.append(first if isinstance(first, str) else 'request')
                     if first == 'Features':
-                        write_frame(connection, {'Capabilities': {'protocol_version': 1, 'exec': True, 'files': True}})
+                        write_frame(connection, {'Capabilities': {'protocol_version': 1, 'exec': True, 'files': True, 'remove_file': True}})
                         continue
                     if first == 'Ping':
                         write_frame(connection, {'Pong': 1})

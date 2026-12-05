@@ -69,6 +69,197 @@ index 13302ad2099aa7c3f734997e0b9c95d387f51e45..431d5413ba9052ffc448ffcdd0e9b289
              .iter().filter(|(_, v)| v.is_empty()).map(|(k, _)| *k).collect();
          if missing.is_empty() { Ok(creds) } else { Err(format!("missing credential settings: {}", missing.join(", "))) }
      }
+diff --git a/src/login.rs b/src/login.rs
+index 960e3bdd6be06cc4d88ca38ec2de7fb6db79e99c..7a1b0b303e10facdc612d6156a209e51f4a26383 100644
+--- a/src/login.rs
++++ b/src/login.rs
+@@ -16,8 +16,7 @@ use std::time::Duration;
+ fn read(path: &str) -> String { std::fs::read_to_string(path).map(|s| s.trim().to_string()).unwrap_or_default() }
+ 
+ fn random_uuid() -> String {
+-    let mut b = [0u8; 16];
+-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") { use std::io::Read; let _ = f.read_exact(&mut b); }
++    let mut b: [u8; 16] = rand::random();
+     b[6] = (b[6] & 0x0f) | 0x40;
+     b[8] = (b[8] & 0x3f) | 0x80;
+     let h = hex::encode(b);
+@@ -93,6 +92,9 @@ fn memory_mb() -> u64 {
+ }
+ 
+ fn screen() -> String {
++    #[cfg(feature="headless-tools")]
++    { return "1920x1080".into(); }
++    #[cfg(not(feature="headless-tools"))]
+     crate::capture::ScreenCapture::new().map(|c| format!("{}x{}", c.width, c.height)).unwrap_or_else(|_| "1920x1080".into())
+ }
+ 
+@@ -172,30 +174,53 @@ fn qr_rgba(content: &str, scale: usize, quiet: usize) -> Result<(Vec<u8>, usize)
+     Ok((rgba, edge))
+ }
+ 
++/// Replace only a regular private login file, using an exclusive random temp.
++/// The old credentials survive write/fsync failures; temporary data stays 0600.
+ pub(crate) fn write_config(cfg: &Value) -> Result<std::path::PathBuf, String> {
+     use std::io::Write;
+-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+-    let path = crate::config::path();
+-    let dir = path.parent().ok_or("config path has no parent")?;
+-    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+-    let tmp = path.with_extension("json.tmp");
+-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)
+-        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+-    f.write_all(serde_json::to_string_pretty(cfg).unwrap_or_default().as_bytes()).map_err(|e| e.to_string())?;
+-    f.sync_all().map_err(|e| e.to_string())?;
+-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+-    std::fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))?;
++    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
++    let path=crate::config::path();
++    let dir=path.parent().ok_or("登录路径无父目录 / Login path has no parent")?;
++    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|_|"无法创建登录目录 / Cannot create login directory")?;
++    let metadata=std::fs::symlink_metadata(dir).map_err(|_|"无法检查登录目录 / Cannot inspect login directory")?;
++    if !metadata.is_dir() || metadata.uid()!=unsafe{libc::geteuid()} || metadata.mode() & 0o022!=0 {
++        return Err("登录目录不安全 / Login directory is not safe".into());
++    }
++    match std::fs::symlink_metadata(&path) {
++        Ok(metadata) if !metadata.is_file() || metadata.uid()!=unsafe{libc::geteuid()} || metadata.mode()&0o077!=0=>return Err("登录文件必须是当前用户的私有普通文件 / Login file must be a private regular file owned by the current user".into()),
++        Ok(_)=>{},
++        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{},
++        Err(_)=>return Err("无法检查登录文件 / Cannot inspect login file".into()),
++    }
++    let bytes=serde_json::to_vec_pretty(cfg).map_err(|_|"无法编码登录信息 / Cannot encode login data")?;
++    if bytes.len()>65536{return Err("登录信息超过大小限制 / Login data exceeds limit".into())}
++    let tmp=dir.join(format!(".uu-login-{}.tmp",random_uuid()));
++    struct Pending(std::path::PathBuf);
++    impl Drop for Pending {
++        fn drop(&mut self) {let _=std::fs::remove_file(&self.0);}
++    }
++    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp).map_err(|_|"无法创建私有登录暂存文件 / Cannot create private login staging file")?;
++    let _pending=Pending(tmp.clone());
++    file.write_all(&bytes).map_err(|_|"无法写入登录信息 / Cannot write login data")?;
++    file.sync_all().map_err(|_|"无法同步登录信息 / Cannot synchronize login data")?;
++    std::fs::rename(&tmp,&path).map_err(|_|"无法保存登录信息 / Cannot commit login data")?;
++    std::fs::File::open(dir).and_then(|file|file.sync_all()).map_err(|_|"无法同步登录目录 / Cannot synchronize login directory")?;
+     Ok(path)
+ }
+ 
+ /// One login at a time per config file (a manual `login` and the service's window would race
+ /// for the same QR session). The lock is released when the returned file is dropped.
+ fn single_instance() -> Result<std::fs::File, String> {
+-    use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
++    use std::os::unix::{fs::{OpenOptionsExt,DirBuilderExt}, io::AsRawFd};
+     let path = crate::config::path().with_file_name("login.lock");
+-    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?; }
+-    let file = std::fs::OpenOptions::new().create(true).write(true).mode(0o600).open(&path)
+-        .map_err(|e| format!("open {}: {e}", path.display()))?;
++    if let Some(dir)=path.parent(){std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|_|"无法创建登录目录 / Cannot create login directory")?;}
++    let file = std::fs::OpenOptions::new().create(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path)
++        .map_err(|_| "无法打开私有登录锁 / Cannot open private login lock")?;
++    {
++        use std::os::unix::fs::MetadataExt;
++        let metadata=file.metadata().map_err(|_|"无法检查登录锁 / Cannot inspect login lock")?;
++        if !metadata.is_file() || metadata.uid()!=unsafe{libc::geteuid()} || metadata.mode()&0o077!=0 {return Err("登录锁权限不安全 / Login lock is not private".into())}
++    }
+     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+         return Err("another login is already in progress (login window already open)".into());
+     }
+@@ -278,10 +303,12 @@ pub fn prepare_identity() -> Result<(Value, Credentials), String> {
+ struct IdentityLock(std::fs::File);
+ impl IdentityLock {
+     fn acquire() -> Result<Self, String> {
+-        use std::os::unix::io::AsRawFd;
++        use std::os::unix::{io::AsRawFd,fs::{OpenOptionsExt,MetadataExt}};
+         let path = crate::config::path().with_extension("lock");
+         if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+-        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|_| "Cannot open the identity lock")?;
++        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path).map_err(|_| "Cannot open the identity lock")?;
++        let metadata=file.metadata().map_err(|_|"无法检查身份锁 / Cannot inspect identity lock")?;
++        if !metadata.is_file() || metadata.uid()!=unsafe{libc::geteuid()} || metadata.mode()&0o077!=0{return Err("身份锁权限不安全 / Identity lock is not private".into())}
+         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 { return Err("Cannot lock the device identity".into()) }
+         Ok(Self(file))
+     }
+@@ -346,6 +373,7 @@ pub(crate) async fn flow(ui: &LoginUi) -> Result<String, String> {
+             ui.qr(&rgba, edge);
+             ui.status(crate::i18n::s("等待扫码…","Waiting for scan…"), Tone::Info);
+         }
++        #[cfg(not(feature="headless-tools"))]
+         if let Some(path)=std::env::var_os("UU_LOGIN_QR_PNG") {
+             use std::io::Write;
+             use std::os::unix::fs::OpenOptionsExt;
+@@ -453,6 +481,74 @@ async fn wait_for_refresh(ui: &LoginUi, reason: &str) {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    /// Scope synthetic auth storage and restore the process environment. No
++    /// network request, account credentials or actual login code is involved.
++    struct Storage {
++        path: std::path::PathBuf,
++
++        previous: Option<std::ffi::OsString>,
++    }
++
++    impl Storage {
++        fn new()->Self {
++            let path=std::env::temp_dir().join(format!("uu-login-storage-{}",random_uuid())).join("config.json");
++            let previous=std::env::var_os("UU_CONFIG");
++            std::env::set_var("UU_CONFIG",&path);
++            Self{path,previous}
++        }
++    }
++
++    impl Drop for Storage {
++        fn drop(&mut self){
++            if let Some(value)=&self.previous{std::env::set_var("UU_CONFIG",value)}else{std::env::remove_var("UU_CONFIG")}
++            let _=std::fs::remove_dir_all(self.path.parent().unwrap());
++        }
++    }
++
++    /// The newly created directory and file are private; an unsafe legacy temp
++    /// symlink is untouched because publication uses an exclusive random name.
++    #[test]
++    fn private_login_storage_ignores_old_fixed_temp_symlinks() {
++        use std::os::unix::fs::{MetadataExt,symlink};
++        let _env=crate::config::test_env_lock().lock().unwrap();
++        let storage=Storage::new();
++        write_config(&json!({"synthetic":1})).unwrap();
++        assert_eq!(std::fs::metadata(&storage.path).unwrap().mode()&0o077,0);
++        assert_eq!(std::fs::metadata(storage.path.parent().unwrap()).unwrap().mode()&0o077,0);
++        let victim=storage.path.with_file_name("victim");
++        std::fs::write(&victim,b"preserve").unwrap();
++        symlink(&victim,storage.path.with_extension("json.tmp")).unwrap();
++        write_config(&json!({"synthetic":2})).unwrap();
++        assert_eq!(std::fs::read(victim).unwrap(),b"preserve");
++        assert_eq!(crate::config::read_fresh().unwrap().unwrap()["synthetic"],2);
++    }
++
++    /// The actual destination cannot be a symlink, and oversized replacements
++    /// leave the previous private file intact rather than truncating it.
++    #[test]
++    fn login_storage_preserves_unsafe_and_oversized_destinations() {
++        use std::os::unix::fs::symlink;
++        let _env=crate::config::test_env_lock().lock().unwrap();
++        let storage=Storage::new();
++        write_config(&json!({"synthetic":1})).unwrap();
++        let before=std::fs::read(&storage.path).unwrap();
++        assert!(write_config(&json!({"synthetic":"x".repeat(65536)})).is_err());
++        assert_eq!(std::fs::read(&storage.path).unwrap(),before);
++        let victim=storage.path.with_file_name("victim");
++        std::fs::rename(&storage.path,&victim).unwrap();
++        symlink(&victim,&storage.path).unwrap();
++        assert!(write_config(&json!({"synthetic":2})).is_err());
++        assert_eq!(std::fs::read(victim).unwrap(),before);
++    }
++
++    /// Headless login metadata has a nominal screen and compiles without any
++    /// capture module; rendering the human QR never needs display services.
++    #[cfg(feature="headless-tools")]
++    #[test]
++    fn headless_registration_does_not_probe_a_display() {
++        assert_eq!(screen(),"1920x1080");
++    }
++
+     #[test]
+     fn qr_poll_keeps_waiting_scanned_and_confirmed_distinct() {
+         let reply = |status| json!({"code": 0, "data": {"status": status}});
 diff --git a/src/viewer/devices.rs b/src/viewer/devices.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..b588f5831947d0c2caecd1666e17d04a261491f8
@@ -1224,10 +1415,10 @@ index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d10
  }
 diff --git a/src/viewer/tools/execution.rs b/src/viewer/tools/execution.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ce161a31b00225d65109f910ea2f79989925951a
+index 0000000000000000000000000000000000000000..ab74a51ce87068d649a0491bdb54794871ffda87
 --- /dev/null
 +++ b/src/viewer/tools/execution.rs
-@@ -0,0 +1,797 @@
+@@ -0,0 +1,806 @@
 +//! Noninteractive jobs reuse the owned-session broker. Scripts and terminal
 +//! bytes stay in memory; results explicitly describe a merged terminal stream.
 +use super::{
@@ -1890,6 +2081,15 @@ index 0000000000000000000000000000000000000000..ce161a31b00225d65109f910ea2f7998
 +                    owned: Some(owned),
 +                    shell,
 +                } => (owned, shell),
++                Message::OpenExecFailed {
++                    cleanup_confirmed,
++                    owned,
++                } => {
++                    attempted = false;
++                    result.cleanup_confirmed = cleanup_confirmed;
++                    result.session_id = owned;
++                    return Err("execution_open_rejected");
++                }
 +                Message::ReadyExec { .. } => return Err("execution_session_ownership_unconfirmed"),
 +                _ => return Err("broker_does_not_support_execution"),
 +            };
@@ -2281,10 +2481,10 @@ index 0000000000000000000000000000000000000000..c163942ebb114b71c5f4dd493d03e8a4
 +}
 diff --git a/src/viewer/tools/file_ipc.rs b/src/viewer/tools/file_ipc.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..225f6cdc3bfc9947471591b9ad4c16c6af3dd310
+index 0000000000000000000000000000000000000000..4c32f2a8615b7dff24b77129840060181b5271fd
 --- /dev/null
 +++ b/src/viewer/tools/file_ipc.rs
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,378 @@
 +//! File operations share the terminal peer and own a serialized transfer slot.
 +//! Dropped clients cancel their workers; shutdown still waits for cleanup.
 +use super::{
@@ -2309,6 +2509,8 @@ index 0000000000000000000000000000000000000000..225f6cdc3bfc9947471591b9ad4c16c6
 +pub enum Request {
 +    List { remote: String },
 +
++    RemoveFile { remote: String },
++
 +    Put { local: PathBuf, remote: String },
 +
 +    Get { remote: String, local: PathBuf },
@@ -2317,7 +2519,7 @@ index 0000000000000000000000000000000000000000..225f6cdc3bfc9947471591b9ad4c16c6
 +impl Request {
 +    pub fn validate(&self) -> Result<(), String> {
 +        let (remote, local) = match self {
-+            Self::List { remote } => (remote, None),
++            Self::List { remote } | Self::RemoveFile { remote } => (remote, None),
 +            Self::Put { local, remote } | Self::Get { remote, local } => (remote, Some(local)),
 +        };
 +        if remote.is_empty()
@@ -2387,6 +2589,10 @@ index 0000000000000000000000000000000000000000..225f6cdc3bfc9947471591b9ad4c16c6
 +            Request::List { remote } => {
 +                let rows = self.core.list_dir(remote).await?;
 +                Ok(Some(rows.into_iter().map(|row|serde_json::json!({"kind":row.kind,"name":row.name,"size":row.size,"modified":row.modified,"path":row.path})).collect()))
++            }
++            Request::RemoveFile { remote } => {
++                self.core.remove_file(remote).await?;
++                Ok(None)
 +            }
 +            Request::Put { local, remote } => {
 +                let (parent, name) =
@@ -2659,10 +2865,10 @@ index 0000000000000000000000000000000000000000..225f6cdc3bfc9947471591b9ad4c16c6
 +mod tests;
 diff --git a/src/viewer/tools/file_ipc/tests.rs b/src/viewer/tools/file_ipc/tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..9bc1e8b330e741ec872f5befe118ccda527a2f68
+index 0000000000000000000000000000000000000000..877f179535dd31e5f31260ccf1d1fdc49b22cca2
 --- /dev/null
 +++ b/src/viewer/tools/file_ipc/tests.rs
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,224 @@
 +//! Exercise the file IPC lifecycle with real host protocol/file I/O and replaced
 +//! WebRTC channels. Fault tests deliberately hold responses until cancellation.
 +use super::*;
@@ -2727,6 +2933,27 @@ index 0000000000000000000000000000000000000000..9bc1e8b330e741ec872f5befe118ccda
 +    );
 +    assert!(!call(service.clone(), get).await.ok);
 +    assert_eq!(std::fs::read(&remote).unwrap(), data);
++    let removed = call(
++        service.clone(),
++        Request::RemoveFile {
++            remote: remote.to_str().unwrap().into(),
++        },
++    )
++    .await;
++    assert!(removed.ok);
++    assert!(!remote.exists());
++    // remove_file must never turn into recursive removal of a directory.
++    assert!(
++        !call(
++            service.clone(),
++            Request::RemoveFile {
++                remote: directory.0.to_str().unwrap().into()
++            }
++        )
++        .await
++        .ok
++    );
++    assert!(directory.0.is_dir());
 +    assert!(service.finish().await);
 +    host.abort();
 +    pump.abort();
@@ -2867,7 +3094,7 @@ index 0000000000000000000000000000000000000000..9bc1e8b330e741ec872f5befe118ccda
 +    assert!(service.finish().await);
 +}
 diff --git a/src/viewer/tools/files.rs b/src/viewer/tools/files.rs
-index 997046445afab2ff76fb5a8e62f9fd8a9fa5f8c2..894e6c78428e47987b9db0905aad5179ed501590 100644
+index 997046445afab2ff76fb5a8e62f9fd8a9fa5f8c2..1174559d84ada2036ce901a2fe8be18f80298dc4 100644
 --- a/src/viewer/tools/files.rs
 +++ b/src/viewer/tools/files.rs
 @@ -21,7 +21,7 @@ pub fn inflate(data:&[u8])->Result<Vec<u8>,String>{
@@ -2889,7 +3116,20 @@ index 997046445afab2ff76fb5a8e62f9fd8a9fa5f8c2..894e6c78428e47987b9db0905aad5179
      /// Cancels the active operation; subsequent operations can reuse the session.
      pub fn cancel(&self){self.canceled.store(true,Ordering::Release);self.wake.notify_waiters();}
      async fn recv(&self,rx:&mut mpsc::Receiver<Packet>)->Result<Vec<u8>,String>{loop{
-@@ -101,11 +104,28 @@ impl Files {
+@@ -65,6 +68,12 @@ impl Files {
+         let rows=if let Some(ref d)=expanded {all(d,1)?}else{all(&b,3)?};
+         rows.into_iter().map(|r|Ok(Entry{kind:uint(r,1),name:text(r,2)?,size:uint(r,3),modified:uint(r,4),path:text(r,5)?})).collect()
+     }
++    /// Remove exactly one remote file through the host's existing FTP RPC.
++    pub async fn remove_file(&self,path:&str)->Result<(),String>{
++        let mut rx=self.rx.lock().await;self.canceled.store(false,Ordering::Release);
++        let reply=self.request(&mut rx,7,&nested(1,path.as_bytes()),5).await?;
++        check(uint(&reply,1))
++    }
+     pub async fn mkdir(&self,path:&str)->Result<(),String>{let mut rx=self.rx.lock().await;self.canceled.store(false,Ordering::Release);let b=self.request(&mut rx,6,&nested(1,path.as_bytes()),5).await?;check(uint(&b,1))}
+     fn report(&self,task:u64,transferred:u64,total:u64){let _=self.progress.try_send(Progress{task,transferred,total});}
+     pub async fn upload(&self,local:impl AsRef<Path>,remote:&str)->Result<(),String>{
+@@ -101,11 +110,28 @@ impl Files {
              if done!=size{return Err("Upload size changed".into())}
              let mut b=id(task,1);wire::int(2,1,&mut b);let r=self.request(&mut rx,9,&b,6).await?;check(uint(&r,2))?;self.report(task,done,size);Ok(())
          }.await;
@@ -2921,7 +3161,7 @@ index 997046445afab2ff76fb5a8e62f9fd8a9fa5f8c2..894e6c78428e47987b9db0905aad5179
          let task=self.next.fetch_add(1,Ordering::Relaxed);let mut b=id(task,0);wire::bytes(2,remote.as_bytes(),&mut b);
          let mut accepted=false;let mut ended=false;
          let result=async {
-@@ -114,8 +134,9 @@ impl Files {
+@@ -114,8 +140,9 @@ impl Files {
          let list=if let Some(ref e)=expanded{all(e,1)?}else{all(&r,3)?};
          let files:Vec<(PathBuf,u64)>=list.iter().map(|f|Ok((safe(&text(f,1)?)?,uint(f,2)))).collect::<Result<_,String>>()?;
          let folder=!text(&r,4)?.is_empty();if !folder && files.len()!=1{return Err("Invalid single file list".into())}
@@ -2932,7 +3172,7 @@ index 997046445afab2ff76fb5a8e62f9fd8a9fa5f8c2..894e6c78428e47987b9db0905aad5179
          let mut open:HashMap<u64,Download>=HashMap::new();let mut completed=std::collections::HashSet::new();let total=files.iter().try_fold(0u64,|sum,x|sum.checked_add(x.1)).ok_or("Download size overflow")?;let mut done=0;
          loop {
              let data=self.recv(&mut rx).await?;
-@@ -134,7 +155,7 @@ impl Files {
+@@ -134,7 +161,7 @@ impl Files {
                      if let Some((path,size))=index.checked_sub(1).and_then(|i|files.get(i as usize)) {
                          if uint(body,3)!=*size || open.contains_key(&index)||completed.contains(&index){code=3}else{
                              let path=stage.0.join(path);if let Some(p)=path.parent(){tokio::fs::create_dir_all(p).await.map_err(|_|"Cannot create download directory")?;}
@@ -2941,7 +3181,7 @@ index 997046445afab2ff76fb5a8e62f9fd8a9fa5f8c2..894e6c78428e47987b9db0905aad5179
                                  Ok(file)=>{open.insert(index,Download{file,written:0,next:None,blocks:BTreeMap::new()});},Err(_)=>code=6,
                              }
                          }
-@@ -159,7 +180,7 @@ impl Files {
+@@ -159,7 +186,7 @@ impl Files {
                      if index==u64::MAX {
                          ended=true;check(uint(body,2))?;
                          if completed.len()!=files.len() || !open.is_empty(){return Err("Incomplete download task".into())}
@@ -4956,10 +5196,10 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..9ea9b3570eec4e47f672fd163ea215a5
  }
  
 diff --git a/src/viewer/tools/terminal_ipc.rs b/src/viewer/tools/terminal_ipc.rs
-index addf567fdd4aa99a4992025e14d3016222a0be34..a2b37abb1408fa9a46dd6a3da17765592074f785 100644
+index addf567fdd4aa99a4992025e14d3016222a0be34..6504f8a7fb4e13baf132b5e4c75ea94ebd4f90d0 100644
 --- a/src/viewer/tools/terminal_ipc.rs
 +++ b/src/viewer/tools/terminal_ipc.rs
-@@ -1,59 +1,506 @@
+@@ -1,59 +1,520 @@
 -//! Local TTY clients share the list process's Terminal; no cloud credentials cross IPC.
 -use super::{terminal::{Terminal,Event},cli};
 -use std::{path::{Path,PathBuf},sync::Arc};
@@ -5008,6 +5248,12 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..a2b37abb1408fa9a46dd6a3da1776559
 +    FileDone(file_ipc::Outcome),
 +
 +    OpenExec,
++
++    OpenExecFailed {
++        cleanup_confirmed: bool,
++
++        owned: Option<u32>,
++    },
 +
 +    ReadyExec {
 +        session: u32,
@@ -5281,7 +5527,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..a2b37abb1408fa9a46dd6a3da1776559
 +                                let _=write(&mut socket,&Message::Snapshot(snapshot)).await;
 +                            },
 +                            Ok(Ok(Message::Features))=>{
-+                                let _=write(&mut socket,&Message::Capabilities(serde_json::json!({"protocol_version":1,"exec":true,"files":files.is_some(),"status":true}))).await;
++                                let _=write(&mut socket,&Message::Capabilities(serde_json::json!({"protocol_version":1,"exec":true,"files":files.is_some(),"remove_file":files.is_some(),"status":true}))).await;
 +                            },
 +                            Ok(Ok(Message::File(request)))=>{let _presence=presence;if let Some(files)=files{files.serve(socket,request).await;}else{let _=write(&mut socket,&Message::Failure("File service unavailable".into())).await;}},
 +                            Ok(Ok(Message::Disconnect))=>{drop(presence);let _=stop.send((socket,false)).await;},
@@ -5487,20 +5733,28 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..a2b37abb1408fa9a46dd6a3da1776559
 +        Err(error) => {
 +            let cleaned =
 +                tokio::time::timeout(std::time::Duration::from_secs(5), cleanup.finish()).await;
-+            let error = match (cleaned, cleanup.owned()) {
++            let error = match (&cleaned, cleanup.owned()) {
 +                (Ok(Ok(())), _) => error,
 +                (_, Some(id)) => format!("{error}; terminal cleanup pending: session_id={id}"),
 +                _ => error,
 +            };
-+            let _ = write(&mut socket, &Message::Failure(error.clone())).await;
++            let response = if is_execution {
++                Message::OpenExecFailed {
++                    cleanup_confirmed: matches!(cleaned, Ok(Ok(()))),
++                    owned: cleanup.owned(),
++                }
++            } else {
++                Message::Failure(error.clone())
++            };
++            let _ = write(&mut socket, &response).await;
 +            return Err(error);
 +        }
-+    };
+     };
+-    let _active=Active{id,sessions:active};
 +    let _active = Active {
 +        id,
 +        sessions: active,
-     };
--    let _active=Active{id,sessions:active};
++    };
 +    let (mut r, mut w) = tokio::io::split(socket);
      let result=async{
 -        write(&mut socket,&Message::Ready(id)).await?;
@@ -5516,7 +5770,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..a2b37abb1408fa9a46dd6a3da1776559
          let _reader=super::Abort(tokio::spawn(async move{loop{
              let message=read(&mut r).await;let failed=message.is_err();
              if tx.send(message).await.is_err() || failed{break}
-@@ -71,82 +518,1036 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
+@@ -71,82 +532,1039 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
              },
          }}Ok(())
      }.await;
@@ -5868,19 +6122,8 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..a2b37abb1408fa9a46dd6a3da1776559
 +            let _relay = super::super::Abort(tokio::spawn(async move {
 +                while let Some(e) = events.recv().await {
 +                    let _ = sender.send(e);
-                 }
-             }));
--            let opening=Arc::new(Mutex::new(()));let active:Sessions=Default::default();let mut clients=Vec::new();let mut tasks=Vec::new();
--            for _ in 0..2{
--                let(mut client,server)=tokio::io::duplex(4096);
--                let(t,opening,active,events)=(t.clone(),opening.clone(),active.clone(),output.subscribe());
--                tasks.push(tokio::spawn(serve(server,t,opening,active,events)));
--                write(&mut client,&Message::Open{session:None,cols:80,rows:24}).await.unwrap();
--                let Message::Ready(id)=read(&mut client).await.unwrap()else{panic!()};clients.push((client,id));
--            }
--            let(mut first,id)=clients.remove(0);write(&mut first,&Message::Close).await.unwrap();
--            assert_eq!(closes.recv().await.unwrap(),id);tasks.remove(0).await.unwrap().unwrap();
--            let(mut second,id)=clients.remove(0);
++                }
++            }));
 +            let (closed, mut closes) = mpsc::channel(8);
 +            let _host = super::super::Abort(tokio::spawn(async move {
 +                let mut next = 40;
@@ -5900,8 +6143,19 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..a2b37abb1408fa9a46dd6a3da1776559
 +                        _ => panic!("Unexpected remote request"),
 +                    };
 +                    input.send((BINARY, reply)).await.unwrap();
-+                }
-+            }));
+                 }
+             }));
+-            let opening=Arc::new(Mutex::new(()));let active:Sessions=Default::default();let mut clients=Vec::new();let mut tasks=Vec::new();
+-            for _ in 0..2{
+-                let(mut client,server)=tokio::io::duplex(4096);
+-                let(t,opening,active,events)=(t.clone(),opening.clone(),active.clone(),output.subscribe());
+-                tasks.push(tokio::spawn(serve(server,t,opening,active,events)));
+-                write(&mut client,&Message::Open{session:None,cols:80,rows:24}).await.unwrap();
+-                let Message::Ready(id)=read(&mut client).await.unwrap()else{panic!()};clients.push((client,id));
+-            }
+-            let(mut first,id)=clients.remove(0);write(&mut first,&Message::Close).await.unwrap();
+-            assert_eq!(closes.recv().await.unwrap(),id);tasks.remove(0).await.unwrap().unwrap();
+-            let(mut second,id)=clients.remove(0);
 +            let opening = Arc::new(Mutex::new(()));
 +            let active: Sessions = Default::default();
 +            let mut clients = Vec::new();
@@ -6348,7 +6602,10 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..a2b37abb1408fa9a46dd6a3da1776559
 +                let Ok(mut socket) = UnixStream::connect(&path).await else {
 +                    break;
 +                };
-+                write(&mut socket, &Message::Inspect).await.unwrap();
++                // The idle deadline may expire after connect but before write.
++                if write(&mut socket, &Message::Inspect).await.is_err() {
++                    break;
++                }
 +                if let Ok(Message::Snapshot(value)) = read(&mut socket).await {
 +                    assert_eq!(value["local_clients"], 0);
 +                    assert_eq!(value["terminal_sessions"], serde_json::json!([]));
@@ -6925,10 +7182,19 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..666124ffcb100fbb2ecaba025a323d2a
 +    assert!(out.recv().await.is_none(),"the local detach key must not be sent as STDIN");
 +}
 diff --git a/src/viewer_main.rs b/src/viewer_main.rs
-index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..c9e4d44253092c0bd12be1cb1287aa06aa5a8248 100644
+index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..8c3c1d4a185bced67eaf08bbfc70108f3cb04a5f 100644
 --- a/src/viewer_main.rs
 +++ b/src/viewer_main.rs
-@@ -15,7 +15,7 @@ use viewer::clipboard;
+@@ -2,6 +2,8 @@
+ #![allow(dead_code)]
+ #[path = "auth.rs"] mod auth;
+ #[path = "config.rs"] mod config;
++#[cfg(feature="headless-tools")] #[path="login.rs"] mod login;
++#[cfg(feature="headless-tools")] #[path="login_ui.rs"] mod login_ui;
+ #[path = "i18n.rs"] mod i18n;
+ #[path = "protocol.rs"] mod protocol;
+ mod ws_transport;
+@@ -15,7 +17,7 @@ use viewer::clipboard;
  #[cfg(test)] #[path="initialization.rs"] mod initialization;
  use viewer::{api::Api,rtc::ReadyPolicy,session::{Options,Session},wire::Shape};
  use std::time::Duration;
@@ -6937,7 +7203,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..c9e4d44253092c0bd12be1cb1287aa06
  const DEFAULT_SHAPE:&str=r#"{"capture_type":1,"platform":3,"client_version":"4.42.0","width":1920,"height":1080,"fps":60,"chroma":1,
   "decoders":[{"fps":60,"codec":1,"width":3840,"height":2160,"chroma":1}],"display_modes":[[1920,1080,60]],
   "displays":[{"id":1,"fps":60,"type":0,"hdr":0}],
-@@ -26,12 +26,64 @@ async fn main() {
+@@ -26,19 +28,104 @@ async fn main() {
      // Do not inherit broad RUST_LOG filters that could expose third-party wire diagnostics.
      let args:Vec<String>=std::env::args().skip(1).collect();
      // The terminal tool owns the TTY: diagnostics would interleave with the remote shell's screen.
@@ -6964,7 +7230,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..c9e4d44253092c0bd12be1cb1287aa06
 +        }
 +    }
 +    match run(&args).await {Ok(())=>{},Err(error)=>{use std::io::Write;let _=writeln!(std::io::stderr(),"{error}");std::process::exit(2)}}
- }
++}
 +
 +/// Keep existing terminal commands compatible while routing all normal use
 +/// through one per-device broker. Direct cloud connections require an explicit
@@ -6986,7 +7252,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..c9e4d44253092c0bd12be1cb1287aa06
 +    let mut command=std::process::Command::new(launcher);
 +    command.arg("terminal").args(["--device",&args[1]]).args(options);
 +    Some(command)
-+}
+ }
 +
  async fn run(args:&[String])->Result<(),String> {
      match args.first().map(String::as_str) {
@@ -7004,8 +7270,19 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..c9e4d44253092c0bd12be1cb1287aa06
 +        },
          None|Some("--help"|"help")=>{println!("{HELP}");Ok(())},
          Some("login") if args.len()==1 || (args.len()==2 && args[1]=="--no-gui")=> {
-             let executable=std::env::current_exe().map_err(|_|"Cannot locate companion login binary")?.with_file_name("uuremote-server");
-@@ -39,6 +91,30 @@ async fn run(args:&[String])->Result<(),String> {
+-            let executable=std::env::current_exe().map_err(|_|"Cannot locate companion login binary")?.with_file_name("uuremote-server");
+-            login_command(&executable,&args[1..]).await
++            #[cfg(all(feature="headless-tools",target_os="linux"))] {
++                use std::io::IsTerminal;
++                if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal(){return Err("请在自己的交互终端运行 uu login，登录码不可写入日志 / Run uu login in your own interactive terminal; login codes must not be captured in logs".into())}
++                let fd=std::env::var("UU_CONNECTION_LOCK_FD").ok().and_then(|value|value.parse::<i32>().ok()).filter(|fd|*fd>=3).ok_or("请通过 uu login 登录 / Start sign-in with uu login")?;
++                let _lock=inherited_connection_lock(fd)?;
++                return login::run(false).await;
++            }
++            #[cfg(not(all(feature="headless-tools",target_os="linux")))] {
++                let executable=std::env::current_exe().map_err(|_|"Cannot locate companion login binary")?.with_file_name("uuremote-server");
++                login_command(&executable,&args[1..]).await
++            }
          }
          #[cfg(uu_gtk)]
          Some("ui") if args.len()==1=> viewer::ui::run(credentials).await,
@@ -7036,7 +7313,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..c9e4d44253092c0bd12be1cb1287aa06
          Some("devices-shape") if args.len()==2=> {
              let method=match args[1].as_str(){"GET"=>reqwest::Method::GET,"POST"=>reqwest::Method::POST,_=>return Err("Device list method must be GET or POST".into())};
              println!("{}",api()?.devices_shape(method).await.map_err(|e|e.to_string())?);
-@@ -63,11 +139,18 @@ async fn run(args:&[String])->Result<(),String> {
+@@ -63,11 +150,18 @@ async fn run(args:&[String])->Result<(),String> {
          }
          Some("power")=>power_command(args).await,
          Some("type")=>type_command(args).await,
@@ -7056,7 +7333,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..c9e4d44253092c0bd12be1cb1287aa06
          Some("assist") if args.len()==2=> {
              let code=viewer::assist::read_code(std::io::stdin().lock())?;
              desktop_command(&["connect".into(),args[1].clone(),"false".into(),"-".into(),"echo".into(),"legacy".into()],Some(code)).await.map_err(|e|crate::tr!("协助连接失败：{e}","Assistance connection failed: {e}"))
-@@ -218,7 +301,7 @@ mod cli_tests {
+@@ -218,7 +312,7 @@ mod cli_tests {
      use super::*;
      #[tokio::test]
      async fn invalid_commands_never_fall_through_to_login_or_host_service() {
@@ -7065,7 +7342,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..c9e4d44253092c0bd12be1cb1287aa06
              assert!(run(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).await.is_err());
          }
      }
-@@ -256,9 +339,33 @@ mod cli_tests {
+@@ -256,9 +350,33 @@ mod cli_tests {
      }
  }
  
@@ -7100,7 +7377,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..c9e4d44253092c0bd12be1cb1287aa06
      #[cfg(not(uu_gtk))] if args[0].ends_with("-ui"){return Err("Tool windows require the GTK build".into())}
      let ports=if args[0]=="portmap"{Some((args[2].parse::<u16>().map_err(|_|"Invalid local port")?,args[4].parse::<u16>().map_err(|_|"Invalid target port")?))}else{None};
      if ports.is_some_and(|(_,port)|port==0) || (args[0]=="portmap" && args[3].trim().is_empty()){return Err("Invalid forwarding target".into())}
-@@ -266,27 +373,98 @@ async fn tool_command(args:&[String])->Result<(),String>{
+@@ -266,27 +384,98 @@ async fn tool_command(args:&[String])->Result<(),String>{
      shape.capture_type=capture;shape.feature_flag.clear();
      if capture!=5{shape.decoders.clear();shape.display_modes.clear();shape.displays.clear();shape.codecs.clear();}
      let creds=credentials()?;let api=Api::new(auth::UUAuthClient::new(creds.clone()),auth::BASE_URL);

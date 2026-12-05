@@ -7,8 +7,10 @@ pub const HELP: &str = "uu — 通过 UU 连接远端终端 / Remote terminals o
     --command SCRIPT | --stdin, --shell auto|sh|powershell|pwsh|cmd, --timeout SECONDS, --json\n\
   uu ls TARGET REMOTE [--json]       查看远端目录 / List remote directory\n\
   uu put TARGET LOCAL REMOTE         上传单文件 / Upload one file\n\
+  uu rm TARGET REMOTE                删除单个远端文件 / Remove one remote file\n\
   uu get TARGET REMOTE LOCAL         下载单文件 / Download one file\n\
     --timeout SECONDS, --json\n\
+  uu login                            本机首次登录 / Sign in on this controller\n\
   uu devices [--json]                 查看 UU 设备 / Discover UU devices\n\
   uu targets [--json]                 查看命名目标 / Show configured destinations\n\
   uu connect [TARGET]                 连接目标终端 / Connect to a target\n\
@@ -43,6 +45,8 @@ pub enum Action {
 
     Connections,
 
+    Login,
+
     Disconnect,
 
     Devices,
@@ -62,6 +66,8 @@ pub enum Action {
 #[derive(Debug, PartialEq)]
 pub enum FileKind {
     List,
+
+    Remove,
 
     Put,
 
@@ -147,7 +153,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     }
     if args
         .get(first)
-        .is_some_and(|word| ["ls", "put", "get"].contains(&word.as_str()))
+        .is_some_and(|word| ["ls", "put", "get", "rm"].contains(&word.as_str()))
     {
         return parse_file(args, first);
     }
@@ -214,6 +220,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         ),
         ["status"] => (Action::Status, None),
         ["status", target] => (Action::Status, Some((*target).into())),
+        ["login"] => (Action::Login, None),
         ["connections"] => (Action::Connections, None),
         ["check"] => (Action::Check, None),
         ["check", target] => (Action::Check, Some((*target).to_owned())),
@@ -252,6 +259,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             )
     {
         return Err(HELP.into());
+    }
+    if action == Action::Login && (config.is_some() || device.is_some() || json) {
+        return Err("登录不使用目标配置或 JSON 输出；可用 UU_HEADLESS_AUTH_CONFIG 指定本机凭据位置 / Login does not use target config or JSON output; select local credential storage with UU_HEADLESS_AUTH_CONFIG".into());
     }
     let legacy_terminal = words.first() == Some(&"terminal");
     json |= words.first() == Some(&"list");
@@ -309,10 +319,15 @@ fn parse_file(args: &[String], command_index: usize) -> Result<Options, String> 
     }
     let kind = match args[command_index].as_str() {
         "ls" => FileKind::List,
+        "rm" => FileKind::Remove,
         "put" => FileKind::Put,
         _ => FileKind::Get,
     };
-    let expected = if kind == FileKind::List { 2 } else { 3 };
+    let expected = if matches!(kind, FileKind::List | FileKind::Remove) {
+        2
+    } else {
+        3
+    };
     if words.len() != expected
         || words
             .iter()
@@ -525,6 +540,25 @@ mod tests {
                 .action,
             Action::Cleanup(CleanupMode::Forget(record.into()))
         );
+    }
+
+    /// Login selects local authentication storage, never a target route file.
+    #[test]
+    fn login_does_not_accept_routing_or_captured_json_options() {
+        assert_eq!(parse(&["login".into()]).unwrap().action, Action::Login);
+        for args in [
+            vec!["login", "--json"],
+            vec!["login", "--config", "route.json"],
+            vec!["login", "pc"],
+        ] {
+            assert!(parse(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_err());
+        }
+        let options = parse(&["rm", "pc", "remote.bin", "--json"].map(str::to_owned)).unwrap();
+        let Action::File(file) = options.action else {
+            panic!()
+        };
+        assert_eq!(file.kind, FileKind::Remove);
+        assert!(file.destination.is_none());
     }
 
     /// Positional file paths stay literal after `--`; target and timeout are

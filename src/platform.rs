@@ -176,8 +176,8 @@ pub fn ensure_connection_available() -> Result<(), String> {
     {
         let mut command = Command::new("/Applications/UURemote.app/Contents/Helpers/uuyc-cli");
         command.args(["device", "status", "--json"]);
-        let response =
-            crate::process::json_output(&mut command, std::time::Duration::from_secs(8))?;
+        let response = crate::process::json_output(&mut command, std::time::Duration::from_secs(8))
+            .map_err(|_| "无法查询官方 UU 状态，请确认 UU 主程序已在后台运行；仅守护进程运行不足以完成检查 / Cannot query official UU state; ensure the main application is running in the background, not only its daemon".to_owned())?;
         if response["success"] != true {
             return Err("Cannot confirm official UU connection state".into());
         }

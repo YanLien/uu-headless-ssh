@@ -15,7 +15,7 @@ uu connect office          # 用目标别名连接
 
 ## 安装与设备发现
 
-macOS 需要安装并登录网易 UU 远程。两种控制端构建均需要 Rust / Cargo、Python 3.9+、Git 和 C 编译工具链；macOS 还需要 Swift / Xcode Command Line Tools。文本模式构建不需要 X11、GTK 或显示服务。
+macOS 需要安装并登录网易 UU 远程，主程序需在后台运行以提供官方连接状态查询。只有守护进程运行时，新连接会被保护检查拒绝；可用 `open -g -j -a /Applications/UURemote.app` 隐藏启动主程序，无需操作屏幕。两种控制端构建均需要 Rust / Cargo、Python 3.9+、Git 和 C 编译工具链；macOS 还需要 Swift / Xcode Command Line Tools。文本模式构建不需要 X11、GTK 或显示服务。
 
 ```sh
 git clone https://github.com/YanLien/uu-headless-ssh.git
@@ -143,11 +143,13 @@ uu cleanup office                    # 连接后核对并补清，输出 JSON
 uu cleanup office --forget RECORD_ID # 仅忘记指定本地记录，不删除远端会话
 ```
 
-恢复清理核对原账号和控制端身份、目标设备、会话 ID、正值创建时间，且只自动结束已分离（`detached`）的匹配会话。已消失的会话清除本地记录；ID 被复用时结束旧记录、保留新会话。缺少创建时间、OPEN 未确认、身份不符或仍在使用时保留会话，在 `pending` 中返回固定原因。尚有待核对记录时 `cleanup` 返回非零退出码。一次核对最长约 8 秒，超时保留记录供后续重试。
+恢复清理核对原账号和控制端身份、目标设备、会话 ID 与正值创建时间。一般目标只自动结束已分离（`detached`）的匹配会话。原生 Windows 在控制端断开后仍把 Shell 标为 `running`：本版会在初次确认新会话归属时，根据已验证的 Windows 清单形状记录 `windows_ephemeral` 策略。旧后台退出后，恢复会再次核对身份，并间隔 250 毫秒查询两次 `last_active_ms`；活动未变化才结束该临时会话。当前后台自己的记录不会被这轮恢复处理。
+
+已消失的会话清除本地记录；ID 被复用时结束旧记录、保留新会话。缺少创建时间、OPEN 未确认、身份不符、活动变化或状态信息不足时保留会话，在 `pending` 中返回固定原因。尚有待核对记录时 `cleanup` 返回非零退出码。一次核对最长约 8 秒，超时保留记录供后续重试。旧版记录没有 Windows 临时策略时，继续按 `detached` 规则处理，不追认新的删除权限。
 
 `attach` 明确接回已有任务时，会在接入确认后解除该会话的自动删除责任；退出仍只分离。手动 `cleanup` 在有本地终端、握手或清理任务时拒绝运行。先核对并处理远端会话，再使用 `--forget` 忘记无法确认的记录；该操作要求共享后台已停止，仅移除选定的本地记录。
 
-记录仅含身份指纹、会话编号和时间，不含命令、终端输出或令牌。macOS 默认保存在 `~/Library/Application Support/uu-headless/cleanup`，Linux 保存在 `$XDG_STATE_HOME/uu-headless/cleanup` 或 `~/.local/state/uu-headless/cleanup`；可用绝对路径 `UU_HEADLESS_STATE_DIR` 指定应用状态目录。目录为 `700`，文件为 `600`，使用文件锁、原子替换和同步落盘。离线列表也可能包含仍在使用的记录，`remote_checked:false` 表示尚未核对远端状态。
+记录仅含身份指纹、会话编号、时间与固定恢复策略，不含命令、Shell 路径、终端输出或令牌。macOS 默认保存在 `~/Library/Application Support/uu-headless/cleanup`，Linux 保存在 `$XDG_STATE_HOME/uu-headless/cleanup` 或 `~/.local/state/uu-headless/cleanup`；可用绝对路径 `UU_HEADLESS_STATE_DIR` 指定应用状态目录。目录为 `700`，文件为 `600`，使用文件锁、原子替换和同步落盘。离线列表也可能包含仍在使用的记录，`remote_checked:false` 表示尚未核对远端状态。
 
 升级前创建的会话没有这些归属记录，需用 `sessions` 核对后明确 `close`；程序不会追认历史会话。运行中的旧后台沿用旧行为，最后窗口退出、空闲后台结束后，后续连接才使用新版记录机制。恢复清理通过本工具原有 UU 连接工作，不安装常驻恢复服务。
 
@@ -192,7 +194,9 @@ python3 scripts/build.py --target x86_64-unknown-linux-gnu
 
 2026-11-14 的迁移前版本验证过 Windows 多终端隔离和经 Windows SSH 的真实链路。2026-12-05 新设备查询已实际读取到账号设备；命名目标、继承描述符、会话管理与主动断开使用本地模拟和真实本地 socket / PTY 验证。历史实机结果不作为新版本全部路线已实测的证明。
 
-macOS 本地共 262 项测试通过：225 项协议 viewer 测试、17 项原生入口测试和 20 项本地集成测试；原生入口通过 Clippy 检查。恢复测试使用真实子进程 SIGKILL、私有文件和模拟 TERM 主机，覆盖 ID 复用、活跃会话保护、接回任务、恢复超时与离线操作。另有一个只供子进程测试调用的夹具按设计不单独执行。x86_64 Linux release 支持交叉构建；Linux 运行结果见 [Controller checks](https://github.com/YanLien/uu-headless-ssh/actions/workflows/controllers.yml)。这些测试不证明真实 Linux 设备间链路已验证。
+macOS 本地共 267 项测试通过：230 项协议 viewer 测试、17 项原生入口测试和 20 项本地集成测试。恢复测试使用真实子进程 SIGKILL、私有文件和模拟 TERM 主机，覆盖 ID 复用、活跃会话保护、接回任务、恢复超时、Windows 活动复查、旧记录兼容与离线操作。原生入口通过 Clippy 检查，另有一个只供子进程测试调用的夹具按设计不单独执行。x86_64 Linux release 支持交叉构建；Linux 运行结果见 [Controller checks](https://github.com/YanLien/uu-headless-ssh/actions/workflows/controllers.yml)。这些测试不证明真实 Linux 设备间链路已验证。
+
+2026-12-05 已在真实 Windows 被控端、全程无屏幕操作下验证：PowerShell 执行、正常退出清理、活动客户端拒绝清理、后台 SIGKILL 后记录保留与恢复删除、`attach` 接回后保留任务，以及下一次新建终端前自动补清。公开 `uu connect windows` 入口通过真实本地 PTY 执行命令并用 Ctrl+] 退出；测试后远端会话、本地记录和后台连接均归零。
 
 ```sh
 cargo test --locked --target-dir .build/native

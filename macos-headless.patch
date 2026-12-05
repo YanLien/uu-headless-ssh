@@ -11,29 +11,33 @@ index 9960dc12cfac5c9d7d7ae6f0b8e6139d94316ec4..223db41038e0a061c28aad43266b02e4
  viewer-sdl = ["native-viewer", "dep:sdl2", "dep:ab_glyph", "dep:png"]
  wayland = []
 diff --git a/README.en.md b/README.en.md
-index 87ba1905abe07c3412ef2bfddef1051a9449207e..40f0a6d12356e2215db1fc85852efa83ae77b8cb 100644
+index 87ba1905abe07c3412ef2bfddef1051a9449207e..84fadedf961febdc52b5f1b1f25e0a23aab99eeb 100644
 --- a/README.en.md
 +++ b/README.en.md
-@@ -688,3 +688,7 @@ Default OFF: set `UU_VIEWER_NATIVE_GAMEPAD=1` to enable input; `UU_VIEWER_NATIVE
+@@ -688,3 +688,9 @@ Default OFF: set `UU_VIEWER_NATIVE_GAMEPAD=1` to enable input; `UU_VIEWER_NATIVE
  Guide forwarding, multiple controllers and adaptive triggers are unsupported; suspend, forced exit and network recovery are not comprehensively verified.
  One reporting user tested input, phone-hotspot WAN, reconnect and rumble on one Windows/Steam Deck pair.
  See [protocol evidence, design and limits](docs/deckpad-native-gamepad.md).
 +
 +## Headless controller recovery
 +
-+The downstream text-only controller patch saves private ownership metadata before OPEN. Recovery only removes detached orphaned terminals matching the account/controller, session ID, and positive creation timestamp. Explicit attachment rescues a task from automatic deletion; missing identity and interrupted OPEN remain pending for review. Offline inspection uses no UU connection. The journal never stores credentials, commands, or terminal output.
++The downstream text-only controller patch saves private ownership metadata before OPEN. Recovery only removes owned orphaned terminals matching the account/controller, session ID, positive creation timestamp, and recorded host-specific recovery policy. Explicit attachment rescues a task from automatic deletion; missing identity and interrupted OPEN remain pending for review. Offline inspection uses no UU connection. The journal never stores credentials, commands, or terminal output.
++
++Live Windows inventories retain `running` after viewer death. V2 records opt only newly owned native Windows ephemeral sessions into process-state recovery, requiring the old owner, matching account/controller and creation identity, plus stable activity on a second inventory. V1 records remain detached-only, and explicit attachment retires ownership. Activity checks do not establish cross-controller attachment exclusion.
 diff --git a/README.md b/README.md
-index d9516818bfdaf05f0977e729f2d3c22d9d154ef3..160c6f8d28acace66791707cb459f537f012a428 100644
+index d9516818bfdaf05f0977e729f2d3c22d9d154ef3..20ea472bfcb2e9913134ea00ec7d2fc021caba97 100644
 --- a/README.md
 +++ b/README.md
-@@ -604,3 +604,7 @@ SDL 控制端可通过现有桌面 CONTROL 通道向 Windows 被控端转发一
+@@ -604,3 +604,9 @@ SDL 控制端可通过现有桌面 CONTROL 通道向 Windows 被控端转发一
  不支持 Guide 键、多手柄和自适应扳机；休眠、强制退出及断网恢复尚未全面验证。
  一名报告用户在一组 Windows + Steam Deck 上测试了输入、手机热点、重连与震动。
  详见[协议证据、设计与限制](docs/deckpad-native-gamepad.md)。
 +
 +## Headless controller recovery / 无屏幕控制端恢复
 +
-+本补丁为无屏幕控制端增加私有的持久归属记录。新建终端前，恢复逻辑核对账号与控制端身份、会话编号、正值 `created_at_ms` 和 `detached` 状态；信息缺失或归属不明时保留会话。明确接回已有任务会解除其自动删除记录。离线检查不调用 UU；记录不保存命令、终端输出或凭据。
++本补丁为无屏幕控制端增加私有的持久归属记录。新建终端前，恢复逻辑核对账号与控制端身份、会话编号、正值 `created_at_ms` 与对应主机的恢复策略；信息缺失或归属不明时保留会话。明确接回已有任务会解除其自动删除记录。离线检查不调用 UU；记录不保存命令、终端输出或凭据。
++
++Windows 实机清单在控制端消失后仍报告 `running`。初始归属清单确认原生 Windows 形状后，版本 2 记录仅为本工具新建临时会话启用进程状态恢复：要求旧后台、同身份与创建时间，并复查稳定的最近活动。旧版记录保持 `detached_only`，显式接回的任务解除记录；无跨控制端接入查询保证。
 diff --git a/build.rs b/build.rs
 index 6a4073c9ca5013dc6a2b459c82aa3960a60e09b7..a6561ee1efebb387e47eacd4e3b3572eb237fb94 100644
 --- a/build.rs
@@ -1220,10 +1224,10 @@ index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d10
  }
 diff --git a/src/viewer/tools/lifecycle.rs b/src/viewer/tools/lifecycle.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..cbe04e0c67448030f16d0630448fc38cfb3f75c2
+index 0000000000000000000000000000000000000000..94476bee5f6198b0a88f54c53ed7027f37efa1bd
 --- /dev/null
 +++ b/src/viewer/tools/lifecycle.rs
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,325 @@
 +//! A terminal created for one command belongs to that command. Keep cleanup
 +//! outside its cancellable I/O future so signaling errors cannot skip deletion.
 +use super::{
@@ -1361,12 +1365,14 @@ index 0000000000000000000000000000000000000000..cbe04e0c67448030f16d0630448fc38c
 +                .iter()
 +                .filter(|row| owned.is_some() && row["session_id"].as_u64() == owned.map(u64::from))
 +                .collect();
-+            let created = if matches.len() == 1 {
-+                matches[0]["created_at_ms"].as_u64().filter(|n| *n != 0)
++            let row = if matches.len() == 1 {
++                Some(matches[0])
 +            } else {
 +                None
 +            };
-+            record.journal.identify(&record.record_id, owned, created)?;
++            record
++                .journal
++                .capture_inventory(&record.record_id, owned, row)?;
 +            record.identity_captured = true;
 +        }
 +        Ok(())
@@ -1566,13 +1572,14 @@ index 3fa50362e2245f13bb05859a441eb27b14fa6579..2b2bff66332d6b43687e56e8c5248b28
  use crate::protocol::{decode_wire,WireValue};
 diff --git a/src/viewer/tools/recovery.rs b/src/viewer/tools/recovery.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d52d28984755e3c55c1953c293a7fe77f2795435
+index 0000000000000000000000000000000000000000..f1cf2c813ca2ea89291371a87feaea6452175ca8
 --- /dev/null
 +++ b/src/viewer/tools/recovery.rs
-@@ -0,0 +1,483 @@
+@@ -0,0 +1,600 @@
 +//! Durable terminal ownership metadata. No commands, output or credentials are
-+//! stored. Recovered ids require the same account, creation time and detached
-+//! state before KILL; an id alone never authorizes recovery deletion.
++//! stored. Recovery matches account, controller and creation identity. Native
++//! Windows process-state metadata needs a recorded ephemeral policy plus an
++//! activity recheck; an id or a `running` label alone never authorizes KILL.
 +use super::terminal::Terminal;
 +use serde::{Deserialize, Serialize};
 +use serde_json::{json, Value};
@@ -1592,6 +1599,17 @@ index 0000000000000000000000000000000000000000..d52d28984755e3c55c1953c293a7fe77
 +
 +const RECORD_LIMIT: usize = 1024;
 +
++#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++enum RecoveryPolicy {
++    #[default]
++    DetachedOnly,
++
++    /// Captured only from a confirmed new native Windows shell. Its `running`
++    /// state describes the process and survives a lost viewer connection.
++    WindowsEphemeral,
++}
++
 +#[derive(Clone, Serialize, Deserialize)]
 +#[serde(deny_unknown_fields)]
 +pub struct Record {
@@ -1610,6 +1628,10 @@ index 0000000000000000000000000000000000000000..d52d28984755e3c55c1953c293a7fe77
 +
 +    /// The host's creation timestamp from the initial owned inventory.
 +    pub created_at_ms: Option<u64>,
++
++    /// Version-one records keep their original conservative interpretation.
++    #[serde(default)]
++    recovery_policy: RecoveryPolicy,
 +}
 +
 +#[derive(Serialize, Deserialize)]
@@ -1729,7 +1751,7 @@ index 0000000000000000000000000000000000000000..d52d28984755e3c55c1953c293a7fe77
 +/// Bound and validate the complete document; parse errors never echo its contents.
 +fn read(directory: &Path, device: &str) -> Result<Document, String> {
 +    let empty = || Document {
-+        version: 1,
++        version: 2,
 +        device_id: device.into(),
 +        records: Vec::new(),
 +    };
@@ -1753,7 +1775,7 @@ index 0000000000000000000000000000000000000000..d52d28984755e3c55c1953c293a7fe77
 +        "清理记录格式无效，原文件已保留 / Invalid cleanup records; file was preserved"
 +    })?;
 +    let mut ids = std::collections::HashSet::new();
-+    if document.version != 1
++    if ![1, 2].contains(&document.version)
 +        || document.device_id != device
 +        || document.records.len() > RECORD_LIMIT
 +        || document.records.iter().any(|record| {
@@ -1772,6 +1794,8 @@ index 0000000000000000000000000000000000000000..d52d28984755e3c55c1953c293a7fe77
 +                || record.session_id == Some(0)
 +                || record.created_at_ms == Some(0)
 +                || record.created_at_ms.is_some() && record.session_id.is_none()
++                || record.recovery_policy == RecoveryPolicy::WindowsEphemeral
++                    && (document.version == 1 || record.created_at_ms.is_none())
 +                || !ids.insert(record.record_id.clone())
 +        })
 +    {
@@ -1822,6 +1846,7 @@ index 0000000000000000000000000000000000000000..d52d28984755e3c55c1953c293a7fe77
 +        }
 +        let mut document = read(&self.0.directory, &self.0.device)?;
 +        let result = operation(&mut document)?;
++        document.version = 2;
 +        let bytes = serde_json::to_vec(&document)
 +            .map_err(|_| "无法编码清理记录 / Cannot encode cleanup records")?;
 +        if bytes.len() as u64 > LIMIT {
@@ -1861,7 +1886,7 @@ index 0000000000000000000000000000000000000000..d52d28984755e3c55c1953c293a7fe77
 +            document.records.push(Record { record_id: id.clone(), scope: self.0.scope.clone(),
 +                owner: self.0.owner.clone(), started_at_ms: std::time::SystemTime::now()
 +                    .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
-+                session_id: None, created_at_ms: None });
++                session_id: None, created_at_ms: None, recovery_policy: RecoveryPolicy::DetachedOnly });
 +            Ok(id)
 +        })
 +    }
@@ -1872,6 +1897,38 @@ index 0000000000000000000000000000000000000000..d52d28984755e3c55c1953c293a7fe77
 +        record_id: &str,
 +        session: Option<u32>,
 +        created: Option<u64>,
++    ) -> Result<(), String> {
++        self.bind_identity(record_id, session, created, RecoveryPolicy::DetachedOnly)
++    }
++
++    /// Derive process-state semantics only from the first confirmed owned
++    /// inventory. Persist the policy, never the host's shell path or name.
++    pub fn capture_inventory(
++        &self,
++        record_id: &str,
++        session: Option<u32>,
++        row: Option<&Value>,
++    ) -> Result<(), String> {
++        let created = row
++            .and_then(|row| row["created_at_ms"].as_u64())
++            .filter(|n| *n != 0);
++        let policy = if session.is_some()
++            && created.is_some()
++            && row.is_some_and(windows_process_metadata)
++        {
++            RecoveryPolicy::WindowsEphemeral
++        } else {
++            RecoveryPolicy::DetachedOnly
++        };
++        self.bind_identity(record_id, session, created, policy)
++    }
++
++    fn bind_identity(
++        &self,
++        record_id: &str,
++        session: Option<u32>,
++        created: Option<u64>,
++        policy: RecoveryPolicy,
 +    ) -> Result<(), String> {
 +        self.mutate(|document| {
 +            let record = document
@@ -1885,6 +1942,7 @@ index 0000000000000000000000000000000000000000..d52d28984755e3c55c1953c293a7fe77
 +                .ok_or("清理记录已丢失 / Cleanup ownership record is missing")?;
 +            record.session_id = session;
 +            record.created_at_ms = created;
++            record.recovery_policy = policy;
 +            Ok(())
 +        })
 +    }
@@ -1925,7 +1983,8 @@ index 0000000000000000000000000000000000000000..d52d28984755e3c55c1953c293a7fe77
 +                };
 +                json!({
 +                    "record_id":record.record_id,"session_id":record.session_id,
-+                    "created_at_ms":record.created_at_ms,"started_at_ms":record.started_at_ms,"phase":phase
++                    "created_at_ms":record.created_at_ms,"started_at_ms":record.started_at_ms,"phase":phase,
++                    "recovery_policy":record.recovery_policy
 +                })
 +            })
 +            .collect();
@@ -2009,7 +2068,51 @@ index 0000000000000000000000000000000000000000..d52d28984755e3c55c1953c293a7fe77
 +            return Ok((false, "id_reused"));
 +        }
 +        if matches[0]["state"] != "detached" {
-+            return Ok((false, "session_in_use_or_unknown"));
++            if record.recovery_policy != RecoveryPolicy::WindowsEphemeral
++                || matches[0]["state"] != "running"
++                || !windows_process_metadata(matches[0])
++            {
++                return Ok((false, "session_in_use_or_unknown"));
++            }
++            let Some(activity) = matches[0]["last_active_ms"].as_u64().filter(|n| *n != 0) else {
++                return Ok((false, "missing_activity_identity"));
++            };
++            // Live Windows verification (2026-12-05): LIST keeps `running`
++            // after SIGKILL of the owning viewer. It is a process state, not a
++            // reliable attachment flag. Only a recorded ephemeral Windows job
++            // qualifies, with immutable identity and a second quiet inventory.
++            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
++            let fresh = match terminal.list_sessions().await {
++                Ok(rows) => rows,
++                Err(_) => return Ok((false, "transport_unavailable")),
++            };
++            let matches: Vec<_> = fresh
++                .iter()
++                .filter(|row| row["session_id"].as_u64() == Some(session as u64))
++                .collect();
++            if matches.is_empty() {
++                self.forget(&record.record_id)?;
++                return Ok((false, "already_absent"));
++            }
++            if matches.len() != 1
++                || matches[0]["created_at_ms"]
++                    .as_u64()
++                    .filter(|n| *n != 0)
++                    .is_none()
++            {
++                return Ok((false, "missing_identity"));
++            }
++            if matches[0]["created_at_ms"].as_u64() != Some(created) {
++                self.forget(&record.record_id)?;
++                return Ok((false, "id_reused"));
++            }
++            if matches[0]["state"] != "detached"
++                && (matches[0]["state"] != "running"
++                    || !windows_process_metadata(matches[0])
++                    || matches[0]["last_active_ms"].as_u64() != Some(activity))
++            {
++                return Ok((false, "session_activity_changed"));
++            }
 +        }
 +        let killed = terminal.kill(session).await;
 +        // The reply can be lost after deletion. Inspect the inventory before
@@ -2045,6 +2148,26 @@ index 0000000000000000000000000000000000000000..d52d28984755e3c55c1953c293a7fe77
 +    }
 +}
 +
++/// Shape observed from the native Windows TERM inventory. The Linux compatible
++/// host lacks last_active_ms and uses attachment state; keep that distinction.
++fn windows_process_metadata(row: &Value) -> bool {
++    let Some(shell) = row["shell"].as_str() else {
++        return false;
++    };
++    let name = shell
++        .trim()
++        .trim_matches('"')
++        .rsplit(['\\', '/'])
++        .next()
++        .unwrap_or("")
++        .to_ascii_lowercase();
++    row["last_active_ms"].as_u64().is_some()
++        && matches!(
++            name.as_str(),
++            "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" | "cmd" | "cmd.exe"
++        )
++}
++
 +/// Project the allowed review fields; keep account fingerprints and owner nonces private.
 +fn pending(record: &Record, reason: &str) -> Value {
 +    json!({"record_id":record.record_id,"session_id":record.session_id,
@@ -2055,10 +2178,10 @@ index 0000000000000000000000000000000000000000..d52d28984755e3c55c1953c293a7fe77
 +mod tests;
 diff --git a/src/viewer/tools/recovery/tests.rs b/src/viewer/tools/recovery/tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0e62d768eeee45c0b208ea15d9bbdd5fd7c325a7
+index 0000000000000000000000000000000000000000..b02e0078316b2be497920b5cd9d8b70f5723234e
 --- /dev/null
 +++ b/src/viewer/tools/recovery/tests.rs
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,561 @@
 +//! Real private files and process termination surround a simulated TERM host.
 +//! No UU account, remote commands, screen or user terminal is accessed.
 +use super::super::{terminal, Packet, Send, Transport, BINARY};
@@ -2117,6 +2240,9 @@ index 0000000000000000000000000000000000000000..0e62d768eeee45c0b208ea15d9bbdd5f
 +
 +    kills: Arc<Mutex<Vec<u32>>>,
 +
++    /// Fault switch: a different viewer updates activity before the recheck.
++    touch_on_recheck: Arc<std::sync::atomic::AtomicBool>,
++
 +    task: tokio::task::JoinHandle<()>,
 +}
 +
@@ -2129,13 +2255,26 @@ index 0000000000000000000000000000000000000000..0e62d768eeee45c0b208ea15d9bbdd5f
 +        let (terminal, _events) = Terminal::new(Transport(Arc::new(Sender(sent))), receive);
 +        let kills = Arc::new(Mutex::new(Vec::new()));
 +        let observed = kills.clone();
++        let touch_on_recheck = Arc::new(std::sync::atomic::AtomicBool::new(false));
++        let touch = touch_on_recheck.clone();
 +        let task = tokio::spawn(async move {
 +            let mut rows = rows;
++            let mut lists = 0;
 +            while let Some((channel, bytes)) = requests.recv().await {
 +                assert_eq!(channel, BINARY);
 +                let frame = crate::terminal::decode(&bytes).unwrap();
 +                let (kind, payload) = match frame.kind {
-+                    terminal::LIST_REQ => (terminal::LIST_RESP, serde_json::to_vec(&rows).unwrap()),
++                    terminal::LIST_REQ => {
++                        lists += 1;
++                        if lists == 2 && touch.load(std::sync::atomic::Ordering::Relaxed) {
++                            for row in &mut rows {
++                                if let Some(activity) = row["last_active_ms"].as_u64() {
++                                    row["last_active_ms"] = json!(activity + 1);
++                                }
++                            }
++                        }
++                        (terminal::LIST_RESP, serde_json::to_vec(&rows).unwrap())
++                    }
 +                    terminal::KILL_REQ => {
 +                        observed.lock().unwrap().push(frame.session);
 +                        if !acknowledge_without_deleting {
@@ -2154,6 +2293,7 @@ index 0000000000000000000000000000000000000000..0e62d768eeee45c0b208ea15d9bbdd5f
 +        Self {
 +            terminal: Arc::new(terminal),
 +            kills,
++            touch_on_recheck,
 +            task,
 +        }
 +    }
@@ -2170,6 +2310,143 @@ index 0000000000000000000000000000000000000000..0e62d768eeee45c0b208ea15d9bbdd5f
 +    let record = journal.reserve().unwrap();
 +    journal.identify(&record, Some(session), created).unwrap();
 +    record
++}
++
++/// Native Windows metadata measured in the live SIGKILL test, with synthetic
++/// identity/timestamps. `running` persists after the owning peer disappears.
++fn windows_row(session: u32, created: u64) -> Value {
++    json!({"session_id":session,"created_at_ms":created,"last_active_ms":created+1,
++        "name":"synthetic-session","shell":"powershell.exe","state":"running"})
++}
++
++fn owned_windows(journal: &Journal, row: &Value) -> String {
++    let record = journal.reserve().unwrap();
++    journal
++        .capture_inventory(
++            &record,
++            row["session_id"].as_u64().map(|id| id as u32),
++            Some(row),
++        )
++        .unwrap();
++    record
++}
++
++/// A Windows process can remain running after viewer death. Only the old
++/// confirmed ephemeral record is removed; unrelated running work is preserved.
++#[tokio::test]
++async fn windows_running_orphan_recovers_after_a_quiet_identity_recheck() {
++    let directory = Directory::new();
++    let row = windows_row(9, 123);
++    owned_windows(&directory.journal(), &row);
++    let host = Host::new(vec![windows_row(7, 55), row], false);
++    let report = directory.journal().recover(&host.terminal).await.unwrap();
++    assert_eq!(report.removed, vec![9]);
++    assert_eq!(*host.kills.lock().unwrap(), vec![9]);
++    assert!(report.pending.is_empty());
++    assert!(read(&directory.0, "aaaaaaaaaaaaaaaa")
++        .unwrap()
++        .records
++        .is_empty());
++}
++
++/// Changed activity during the second inventory cancels recovery, retaining
++/// the record rather than terminating a task that another viewer may be using.
++#[tokio::test]
++async fn changed_windows_activity_preserves_the_session_and_record() {
++    let directory = Directory::new();
++    let row = windows_row(9, 123);
++    owned_windows(&directory.journal(), &row);
++    let host = Host::new(vec![row], false);
++    host.touch_on_recheck
++        .store(true, std::sync::atomic::Ordering::Relaxed);
++    let report = directory.journal().recover(&host.terminal).await.unwrap();
++    assert_eq!(report.pending[0]["reason"], "session_activity_changed");
++    assert!(host.kills.lock().unwrap().is_empty());
++    assert_eq!(
++        read(&directory.0, "aaaaaaaaaaaaaaaa")
++            .unwrap()
++            .records
++            .len(),
++        1
++    );
++}
++
++/// Opting a confirmed Windows record into process-state recovery never weakens
++/// identity, current-owner or id-reuse protection.
++#[tokio::test]
++async fn windows_policy_keeps_owner_scope_and_creation_identity_guards() {
++    for scenario in ["current", "foreign", "reused"] {
++        let directory = Directory::new();
++        let original = directory.journal();
++        let mut row = windows_row(9, 123);
++        owned_windows(&original, &row);
++        let journal = match scenario {
++            "current" => original,
++            "foreign" => Journal::open(
++                &directory.0,
++                "aaaaaaaaaaaaaaaa",
++                "different-user",
++                "synthetic-controller",
++            )
++            .unwrap(),
++            _ => {
++                row["created_at_ms"] = json!(456);
++                directory.journal()
++            }
++        };
++        let host = Host::new(vec![row], false);
++        let report = journal.recover(&host.terminal).await.unwrap();
++        assert!(host.kills.lock().unwrap().is_empty());
++        if scenario == "reused" {
++            assert_eq!(report.resolved[0]["reason"], "id_reused");
++        } else {
++            assert_eq!(report.pending.len(), 1);
++        }
++    }
++}
++
++/// V1 journals have no process-state policy. Reading them must not retroactively
++/// authorize deletion of running sessions merely because their host is Windows.
++#[tokio::test]
++async fn version_one_records_keep_detached_only_recovery() {
++    let directory = Directory::new();
++    owned(&directory.journal(), 9, Some(123));
++    let path = directory
++        .0
++        .join(format!("{}.json", stem("aaaaaaaaaaaaaaaa").unwrap()));
++    let mut legacy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
++    legacy["version"] = json!(1);
++    for record in legacy["records"].as_array_mut().unwrap() {
++        record.as_object_mut().unwrap().remove("recovery_policy");
++    }
++    std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
++    let host = Host::new(vec![windows_row(9, 123)], false);
++    let report = directory.journal().recover(&host.terminal).await.unwrap();
++    assert_eq!(report.pending[0]["reason"], "session_in_use_or_unknown");
++    assert!(host.kills.lock().unwrap().is_empty());
++    assert_eq!(
++        read(&directory.0, "aaaaaaaaaaaaaaaa")
++            .unwrap()
++            .records
++            .len(),
++        1
++    );
++}
++
++/// A shell name alone cannot select Windows semantics. Unknown shells and
++/// POSIX inventories keep attachment-state recovery even with running labels.
++#[test]
++fn native_windows_policy_requires_the_observed_inventory_shape() {
++    for row in [
++        json!({"session_id":9,"created_at_ms":123,"state":"running","shell":"powershell.exe"}),
++        json!({"session_id":9,"created_at_ms":123,"last_active_ms":124,"state":"running","shell":"/bin/bash"}),
++        json!({"session_id":9,"created_at_ms":123,"last_active_ms":124,"state":"running","shell":"unknown"}),
++    ] {
++        let directory = Directory::new();
++        owned_windows(&directory.journal(), &row);
++        let saved = read(&directory.0, "aaaaaaaaaaaaaaaa").unwrap();
++        assert!(saved.records[0].recovery_policy == RecoveryPolicy::DetachedOnly);
++    }
 +}
 +
 +/// The actual lifecycle adapter reserves before OPEN, saves the acknowledged

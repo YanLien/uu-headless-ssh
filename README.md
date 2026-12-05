@@ -133,6 +133,24 @@ uu disconnect office                 # 主动关闭空闲共享连接
 
 自动清理只处理确认归本次调用所有的会话。网络不可达或归属不明时报告未确认的清理与已知 ID，不猜测删除其他会话。先用 `sessions` 核对，再明确 `close` 要结束的 ID。不要把交互输出重定向到日志中保存。
 
+## 异常中断后的恢复清理
+
+创建新会话前持久保存清理意图，获得会话 ID 和创建时间后补全记录。正常清理确认后移除记录；后台崩溃或机器重启后，记录仍会保留。下一次 `connect` 新建会话之前，自动检查旧记录并补清匹配的残留。`sessions` 和直接目标的 `check` 不触发这轮自动删除。
+
+```sh
+uu cleanup office --list             # 离线查看本地记录，不登录、不连接 UU
+uu cleanup office                    # 连接后核对并补清，输出 JSON
+uu cleanup office --forget RECORD_ID # 仅忘记指定本地记录，不删除远端会话
+```
+
+恢复清理核对原账号和控制端身份、目标设备、会话 ID、正值创建时间，且只自动结束已分离（`detached`）的匹配会话。已消失的会话清除本地记录；ID 被复用时结束旧记录、保留新会话。缺少创建时间、OPEN 未确认、身份不符或仍在使用时保留会话，在 `pending` 中返回固定原因。尚有待核对记录时 `cleanup` 返回非零退出码。一次核对最长约 8 秒，超时保留记录供后续重试。
+
+`attach` 明确接回已有任务时，会在接入确认后解除该会话的自动删除责任；退出仍只分离。手动 `cleanup` 在有本地终端、握手或清理任务时拒绝运行。先核对并处理远端会话，再使用 `--forget` 忘记无法确认的记录；该操作要求共享后台已停止，仅移除选定的本地记录。
+
+记录仅含身份指纹、会话编号和时间，不含命令、终端输出或令牌。macOS 默认保存在 `~/Library/Application Support/uu-headless/cleanup`，Linux 保存在 `$XDG_STATE_HOME/uu-headless/cleanup` 或 `~/.local/state/uu-headless/cleanup`；可用绝对路径 `UU_HEADLESS_STATE_DIR` 指定应用状态目录。目录为 `700`，文件为 `600`，使用文件锁、原子替换和同步落盘。离线列表也可能包含仍在使用的记录，`remote_checked:false` 表示尚未核对远端状态。
+
+升级前创建的会话没有这些归属记录，需用 `sessions` 核对后明确 `close`；程序不会追认历史会话。运行中的旧后台沿用旧行为，最后窗口退出、空闲后台结束后，后续连接才使用新版记录机制。恢复清理通过本工具原有 UU 连接工作，不安装常驻恢复服务。
+
 ## 连接检查与共存限制
 
 ```sh
@@ -174,7 +192,7 @@ python3 scripts/build.py --target x86_64-unknown-linux-gnu
 
 2026-11-14 的迁移前版本验证过 Windows 多终端隔离和经 Windows SSH 的真实链路。2026-12-05 新设备查询已实际读取到账号设备；命名目标、继承描述符、会话管理与主动断开使用本地模拟和真实本地 socket / PTY 验证。历史实机结果不作为新版本全部路线已实测的证明。
 
-当前 macOS 本地验证共 249 项通过：216 项协议 viewer 测试、16 项原生入口测试、17 项构建与命令集成测试；原生入口通过 Clippy 检查。另有一个只供子进程测试调用的夹具按设计不单独执行。x86_64 Linux release 已交叉构建；Linux 运行测试见仓库的 [Controller checks](https://github.com/YanLien/uu-headless-ssh/actions/workflows/controllers.yml)，全部使用合成凭据和本地模拟服务，不证明真实 Linux 设备间链路已验证。
+macOS 本地共 262 项测试通过：225 项协议 viewer 测试、17 项原生入口测试和 20 项本地集成测试；原生入口通过 Clippy 检查。恢复测试使用真实子进程 SIGKILL、私有文件和模拟 TERM 主机，覆盖 ID 复用、活跃会话保护、接回任务、恢复超时与离线操作。另有一个只供子进程测试调用的夹具按设计不单独执行。x86_64 Linux release 支持交叉构建；Linux 运行结果见 [Controller checks](https://github.com/YanLien/uu-headless-ssh/actions/workflows/controllers.yml)。这些测试不证明真实 Linux 设备间链路已验证。
 
 ```sh
 cargo test --locked --target-dir .build/native

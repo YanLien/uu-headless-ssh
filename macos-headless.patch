@@ -10,6 +10,30 @@ index 9960dc12cfac5c9d7d7ae6f0b8e6139d94316ec4..223db41038e0a061c28aad43266b02e4
  viewer-ffmpeg = ["native-viewer", "dep:ffmpeg-next"]
  viewer-sdl = ["native-viewer", "dep:sdl2", "dep:ab_glyph", "dep:png"]
  wayland = []
+diff --git a/README.en.md b/README.en.md
+index 87ba1905abe07c3412ef2bfddef1051a9449207e..40f0a6d12356e2215db1fc85852efa83ae77b8cb 100644
+--- a/README.en.md
++++ b/README.en.md
+@@ -688,3 +688,7 @@ Default OFF: set `UU_VIEWER_NATIVE_GAMEPAD=1` to enable input; `UU_VIEWER_NATIVE
+ Guide forwarding, multiple controllers and adaptive triggers are unsupported; suspend, forced exit and network recovery are not comprehensively verified.
+ One reporting user tested input, phone-hotspot WAN, reconnect and rumble on one Windows/Steam Deck pair.
+ See [protocol evidence, design and limits](docs/deckpad-native-gamepad.md).
++
++## Headless controller recovery
++
++The downstream text-only controller patch saves private ownership metadata before OPEN. Recovery only removes detached orphaned terminals matching the account/controller, session ID, and positive creation timestamp. Explicit attachment rescues a task from automatic deletion; missing identity and interrupted OPEN remain pending for review. Offline inspection uses no UU connection. The journal never stores credentials, commands, or terminal output.
+diff --git a/README.md b/README.md
+index d9516818bfdaf05f0977e729f2d3c22d9d154ef3..160c6f8d28acace66791707cb459f537f012a428 100644
+--- a/README.md
++++ b/README.md
+@@ -604,3 +604,7 @@ SDL 控制端可通过现有桌面 CONTROL 通道向 Windows 被控端转发一
+ 不支持 Guide 键、多手柄和自适应扳机；休眠、强制退出及断网恢复尚未全面验证。
+ 一名报告用户在一组 Windows + Steam Deck 上测试了输入、手机热点、重连与震动。
+ 详见[协议证据、设计与限制](docs/deckpad-native-gamepad.md)。
++
++## Headless controller recovery / 无屏幕控制端恢复
++
++本补丁为无屏幕控制端增加私有的持久归属记录。新建终端前，恢复逻辑核对账号与控制端身份、会话编号、正值 `created_at_ms` 和 `detached` 状态；信息缺失或归属不明时保留会话。明确接回已有任务会解除其自动删除记录。离线检查不调用 UU；记录不保存命令、终端输出或凭据。
 diff --git a/build.rs b/build.rs
 index 6a4073c9ca5013dc6a2b459c82aa3960a60e09b7..a6561ee1efebb387e47eacd4e3b3572eb237fb94 100644
 --- a/build.rs
@@ -1196,13 +1220,16 @@ index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d10
  }
 diff --git a/src/viewer/tools/lifecycle.rs b/src/viewer/tools/lifecycle.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7d5162a4110584f8b29e0e9b2002c8bbe1dd73d9
+index 0000000000000000000000000000000000000000..cbe04e0c67448030f16d0630448fc38cfb3f75c2
 --- /dev/null
 +++ b/src/viewer/tools/lifecycle.rs
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,323 @@
 +//! A terminal created for one command belongs to that command. Keep cleanup
 +//! outside its cancellable I/O future so signaling errors cannot skip deletion.
-+use super::terminal::Terminal;
++use super::{
++    recovery::{Journal, Report},
++    terminal::Terminal,
++};
 +use serde_json::Value;
 +use std::{
 +    collections::HashSet,
@@ -1215,6 +1242,16 @@ index 0000000000000000000000000000000000000000..7d5162a4110584f8b29e0e9b2002c8bb
 +
 +    /// Client disconnect and transport shutdown may race to perform cleanup.
 +    finishing: Arc<tokio::sync::Mutex<()>>,
++
++    durable: Arc<Mutex<Option<Durable>>>,
++}
++
++struct Durable {
++    journal: Journal,
++
++    record_id: String,
++
++    identity_captured: bool,
 +}
 +
 +struct Tracked {
@@ -1285,8 +1322,78 @@ index 0000000000000000000000000000000000000000..7d5162a4110584f8b29e0e9b2002c8bb
 +    }
 +
 +    /// Forget ownership only after cleanup succeeded or was explicitly resolved.
-+    pub fn complete(&self) {
++    pub fn complete(&self) -> Result<(), String> {
++        let mut durable = self.durable.lock().unwrap();
++        if let Some(record) = durable.as_ref() {
++            record.journal.forget(&record.record_id)?;
++        }
++        durable.take();
 +        self.state.lock().unwrap().take();
++        Ok(())
++    }
++
++    /// Preserve the acknowledged id before another await. A reused existing id
++    /// ceases to be our durable cleanup responsibility and is only detached.
++    pub fn persist_open(&self) -> Result<(), String> {
++        let snapshot = self
++            .state
++            .lock()
++            .unwrap()
++            .as_ref()
++            .map(|tracked| (tracked.existing, tracked.owned));
++        let mut durable = self.durable.lock().unwrap();
++        if let (Some((existing, owned)), Some(record)) = (snapshot, durable.as_ref()) {
++            if existing {
++                record.journal.forget(&record.record_id)?;
++                durable.take();
++            } else {
++                record.journal.identify(&record.record_id, owned, None)?;
++            }
++        }
++        Ok(())
++    }
++
++    fn persist_inventory(&self, rows: &[Value]) -> Result<(), String> {
++        let owned = self.owned();
++        let mut durable = self.durable.lock().unwrap();
++        if let Some(record) = durable.as_mut() {
++            let matches: Vec<_> = rows
++                .iter()
++                .filter(|row| owned.is_some() && row["session_id"].as_u64() == owned.map(u64::from))
++                .collect();
++            let created = if matches.len() == 1 {
++                matches[0]["created_at_ms"].as_u64().filter(|n| *n != 0)
++            } else {
++                None
++            };
++            record.journal.identify(&record.record_id, owned, created)?;
++            record.identity_captured = true;
++        }
++        Ok(())
++    }
++
++    /// Capture only creation metadata before accepting input. Missing metadata
++    /// permits current-process cleanup but prevents automatic crash recovery.
++    pub async fn remember_identity(&self) -> Result<(), String> {
++        if !self
++            .durable
++            .lock()
++            .unwrap()
++            .as_ref()
++            .is_some_and(|record| !record.identity_captured)
++        {
++            return Ok(());
++        }
++        let terminal = self
++            .state
++            .lock()
++            .unwrap()
++            .as_ref()
++            .map(|tracked| tracked.terminal.clone());
++        if let Some(terminal) = terminal {
++            self.persist_inventory(&terminal.list_sessions().await?)?;
++        }
++        Ok(())
 +    }
 +
 +    /// Windows OPEN may acknowledge only success, with wire id zero. Compare
@@ -1309,7 +1416,8 @@ index 0000000000000000000000000000000000000000..7d5162a4110584f8b29e0e9b2002c8bb
 +            tracked.identification_started = true;
 +            (tracked.terminal.clone(), tracked.before.clone())
 +        };
-+        let after = ids(&terminal.list_sessions().await?);
++        let rows = terminal.list_sessions().await?;
++        let after = ids(&rows);
 +        let created: Vec<_> = after.difference(&before).copied().collect();
 +        if created.len() != 1 {
 +            return Err("Cannot identify the newly created terminal safely".into());
@@ -1317,6 +1425,7 @@ index 0000000000000000000000000000000000000000..7d5162a4110584f8b29e0e9b2002c8bb
 +        if let Some(tracked) = self.state.lock().unwrap().as_mut() {
 +            tracked.owned = created.first().copied();
 +        }
++        self.persist_inventory(&rows)?;
 +        Ok(())
 +    }
 +
@@ -1352,7 +1461,7 @@ index 0000000000000000000000000000000000000000..7d5162a4110584f8b29e0e9b2002c8bb
 +                }
 +            }
 +        }
-+        self.complete();
++        self.complete()?;
 +        Ok(())
 +    }
 +}
@@ -1360,27 +1469,93 @@ index 0000000000000000000000000000000000000000..7d5162a4110584f8b29e0e9b2002c8bb
 +/// Retain every live client's ownership outside the server's cancellable I/O.
 +/// Completed entries release their terminal worker and can be pruned safely.
 +#[derive(Clone, Default)]
-+pub struct Registry(Arc<Mutex<Vec<Cleanup>>>);
++pub struct Registry {
++    entries: Arc<Mutex<Vec<Cleanup>>>,
++
++    journal: Option<Journal>,
++}
 +
 +impl Registry {
-+    pub fn register(&self, cleanup: Cleanup) {
-+        let mut entries = self.0.lock().unwrap();
-+        entries.retain(|entry| entry.state.lock().unwrap().is_some());
-+        entries.push(cleanup);
++    /// Start one broker instance backed by its device's private durable journal.
++    pub fn persistent(
++        directory: &std::path::Path,
++        device: &str,
++        user: &str,
++        controller: &str,
++    ) -> Result<Self, String> {
++        Ok(Self {
++            entries: Default::default(),
++            journal: Some(Journal::open(directory, device, user, controller)?),
++        })
 +    }
 +
++    /// Reserve durable intent before OPEN; a write failure prevents remote creation.
++    pub fn register(&self, cleanup: Cleanup) -> Result<(), String> {
++        if cleanup
++            .state
++            .lock()
++            .unwrap()
++            .as_ref()
++            .is_some_and(|tracked| !tracked.existing)
++        {
++            if let Some(journal) = &self.journal {
++                let record_id = journal.reserve()?;
++                *cleanup.durable.lock().unwrap() = Some(Durable {
++                    journal: journal.clone(),
++                    record_id,
++                    identity_captured: false,
++                });
++            }
++        }
++        let mut entries = self.entries.lock().unwrap();
++        entries.retain(|entry| entry.state.lock().unwrap().is_some());
++        entries.push(cleanup);
++        Ok(())
++    }
++
++    /// Retain ownership handles outside cancellable client and connection futures.
 +    pub fn entries(&self) -> Vec<Cleanup> {
-+        self.0.lock().unwrap().clone()
++        self.entries.lock().unwrap().clone()
++    }
++
++    /// Check old records through the current transport, without creating a shell.
++    pub async fn recover(&self, terminal: &Terminal) -> Result<Report, String> {
++        match &self.journal {
++            Some(journal) => journal.recover(terminal).await,
++            None => Ok(Report::default()),
++        }
++    }
++
++    /// Explicitly selected sessions no longer need this account's deletion records.
++    pub fn closed(&self, ids: &[u32]) -> Result<(), String> {
++        match &self.journal {
++            Some(journal) => journal.closed(ids),
++            None => Ok(()),
++        }
++    }
++
++    /// Explicit attachment rescues a previously ephemeral session. Retire both
++    /// its durable record and any idle in-memory cleanup handle after OPEN ACK,
++    /// so later disconnect cannot undo the user's choice to retain the task.
++    pub fn preserve_attachment(&self, id: u32) -> Result<(), String> {
++        self.closed(&[id])?;
++        for cleanup in self.entries() {
++            if cleanup.owned() == Some(id) {
++                cleanup.complete()?;
++            }
++        }
++        Ok(())
 +    }
 +}
 diff --git a/src/viewer/tools/mod.rs b/src/viewer/tools/mod.rs
-index 3fa50362e2245f13bb05859a441eb27b14fa6579..4ddab4a7f3efcab101e4aa1e833740f2a3fba178 100644
+index 3fa50362e2245f13bb05859a441eb27b14fa6579..2b2bff66332d6b43687e56e8c5248b284a316a5d 100644
 --- a/src/viewer/tools/mod.rs
 +++ b/src/viewer/tools/mod.rs
-@@ -1,9 +1,11 @@
+@@ -1,9 +1,12 @@
  //! Tool transports use only this peer's ordered channels; payloads are never logged.
  pub mod terminal;
 +pub mod lifecycle;
++pub mod recovery;
  pub mod files;
  pub mod portmap;
  pub mod cli;
@@ -1389,6 +1564,908 @@ index 3fa50362e2245f13bb05859a441eb27b14fa6579..4ddab4a7f3efcab101e4aa1e833740f2
  use std::{sync::{Arc,Mutex},time::Duration};
  use tokio::sync::mpsc;
  use crate::protocol::{decode_wire,WireValue};
+diff --git a/src/viewer/tools/recovery.rs b/src/viewer/tools/recovery.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d52d28984755e3c55c1953c293a7fe77f2795435
+--- /dev/null
++++ b/src/viewer/tools/recovery.rs
+@@ -0,0 +1,483 @@
++//! Durable terminal ownership metadata. No commands, output or credentials are
++//! stored. Recovered ids require the same account, creation time and detached
++//! state before KILL; an id alone never authorizes recovery deletion.
++use super::terminal::Terminal;
++use serde::{Deserialize, Serialize};
++use serde_json::{json, Value};
++use sha2::{Digest, Sha256};
++use std::{
++    fs::{File, OpenOptions},
++    io::{Read, Write},
++    os::{
++        fd::AsRawFd,
++        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
++    },
++    path::{Path, PathBuf},
++    sync::{Arc, Mutex},
++};
++
++const LIMIT: u64 = 1024 * 1024;
++
++const RECORD_LIMIT: usize = 1024;
++
++#[derive(Clone, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct Record {
++    pub record_id: String,
++
++    /// Account/controller fingerprint, never a token or login configuration.
++    scope: String,
++
++    /// Random broker instance id; process ids may be reused after restart.
++    owner: String,
++
++    /// Local review metadata, never used to infer remote ownership.
++    pub started_at_ms: u64,
++
++    pub session_id: Option<u32>,
++
++    /// The host's creation timestamp from the initial owned inventory.
++    pub created_at_ms: Option<u64>,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Document {
++    version: u8,
++
++    device_id: String,
++
++    records: Vec<Record>,
++}
++
++/// Public recovery results contain explicit metadata and fixed reason codes.
++#[derive(Default, Serialize)]
++pub struct Report {
++    pub removed: Vec<u32>,
++
++    pub resolved: Vec<Value>,
++
++    pub pending: Vec<Value>,
++}
++
++impl Report {
++    /// Keep machine output stable and distinguish pending work from confirmed cleanup.
++    pub fn value(&self) -> Value {
++        json!({"cleanup_confirmed":self.pending.is_empty(),"removed":self.removed,
++            "resolved":self.resolved,"pending":self.pending})
++    }
++}
++
++#[derive(Clone)]
++pub struct Journal(Arc<Inner>);
++
++struct Inner {
++    directory: PathBuf,
++
++    device: String,
++
++    scope: String,
++
++    /// A new nonce distinguishes orphaned records from this broker's live work.
++    owner: String,
++
++    gate: Mutex<()>,
++}
++
++/// Hash identity fields with length prefixes; never persist authentication data.
++fn scope(user: &str, controller: &str) -> String {
++    let mut hash = Sha256::new();
++    for field in [user, controller] {
++        hash.update((field.len() as u64).to_be_bytes());
++        hash.update(field.as_bytes());
++    }
++    format!("{:x}", hash.finalize())
++}
++
++/// Use a validated device identity as a stable, path-safe filename key.
++fn stem(device: &str) -> Result<String, String> {
++    if device.len() != 16
++        || !device
++            .bytes()
++            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
++    {
++        return Err("恢复记录的设备 ID 无效 / Invalid recovery device ID".into());
++    }
++    Ok(format!("{:x}", Sha256::digest(device.as_bytes())))
++}
++
++/// Inspection leaves absent directories absent; writers create private paths.
++fn private_directory(directory: &Path, create: bool) -> Result<bool, String> {
++    if create {
++        std::fs::DirBuilder::new()
++            .recursive(true)
++            .mode(0o700)
++            .create(directory)
++            .map_err(|_| "无法创建清理记录目录 / Cannot create cleanup record directory")?;
++    }
++    let metadata = match std::fs::symlink_metadata(directory) {
++        Ok(metadata) => metadata,
++        Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
++        Err(_) => {
++            return Err("无法检查清理记录目录 / Cannot inspect cleanup record directory".into())
++        }
++    };
++    if !metadata.is_dir()
++        || metadata.uid() != unsafe { libc::geteuid() }
++        || metadata.mode() & 0o077 != 0
++    {
++        return Err("清理记录目录必须属于当前用户且权限为 700 / Cleanup record directory must be private and owned by the current user (mode 700)".into());
++    }
++    Ok(true)
++}
++
++/// Refuse symlinks and special files without waiting on a FIFO's other endpoint.
++fn private_file(path: &Path, create: bool) -> Result<File, std::io::Error> {
++    let file = OpenOptions::new()
++        .read(true)
++        .write(create)
++        .create(create)
++        .truncate(false)
++        .mode(0o600)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
++        .open(path)?;
++    let metadata = file.metadata()?;
++    if !metadata.is_file()
++        || metadata.uid() != unsafe { libc::geteuid() }
++        || metadata.mode() & 0o077 != 0
++    {
++        return Err(std::io::Error::new(
++            std::io::ErrorKind::PermissionDenied,
++            "Unsafe cleanup file",
++        ));
++    }
++    Ok(file)
++}
++
++/// Bound and validate the complete document; parse errors never echo its contents.
++fn read(directory: &Path, device: &str) -> Result<Document, String> {
++    let empty = || Document {
++        version: 1,
++        device_id: device.into(),
++        records: Vec::new(),
++    };
++    let name = stem(device)?;
++    if !private_directory(directory, false)? {
++        return Ok(empty());
++    }
++    let file = match private_file(&directory.join(format!("{name}.json")), false) {
++        Ok(file) => file,
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(empty()),
++        Err(_) => return Err("无法读取私有清理记录 / Cannot read private cleanup records".into()),
++    };
++    let mut bytes = Vec::new();
++    file.take(LIMIT + 1)
++        .read_to_end(&mut bytes)
++        .map_err(|_| "无法读取清理记录 / Cannot read cleanup records")?;
++    if bytes.len() as u64 > LIMIT {
++        return Err("清理记录超出大小限制 / Cleanup records exceed size limit".into());
++    }
++    let document: Document = serde_json::from_slice(&bytes).map_err(|_| {
++        "清理记录格式无效，原文件已保留 / Invalid cleanup records; file was preserved"
++    })?;
++    let mut ids = std::collections::HashSet::new();
++    if document.version != 1
++        || document.device_id != device
++        || document.records.len() > RECORD_LIMIT
++        || document.records.iter().any(|record| {
++            record.record_id.len() != 36
++                || record.owner.len() != 36
++                || !record
++                    .record_id
++                    .bytes()
++                    .all(|b| b.is_ascii_hexdigit() || b == b'-')
++                || !record
++                    .owner
++                    .bytes()
++                    .all(|b| b.is_ascii_hexdigit() || b == b'-')
++                || record.scope.len() != 64
++                || !record.scope.bytes().all(|b| b.is_ascii_hexdigit())
++                || record.session_id == Some(0)
++                || record.created_at_ms == Some(0)
++                || record.created_at_ms.is_some() && record.session_id.is_none()
++                || !ids.insert(record.record_id.clone())
++        })
++    {
++        return Err("清理记录身份或版本无效，原文件已保留 / Invalid cleanup identity or version; file was preserved".into());
++    }
++    Ok(document)
++}
++
++impl Journal {
++    /// The caller holds the device startup lock before creating writable state.
++    pub fn open(
++        directory: &Path,
++        device: &str,
++        user: &str,
++        controller: &str,
++    ) -> Result<Self, String> {
++        stem(device)?;
++        private_directory(directory, true)?;
++        read(directory, device)?;
++        Ok(Self(Arc::new(Inner {
++            directory: directory.into(),
++            device: device.into(),
++            scope: scope(user, controller),
++            owner: super::super::wire::uuid(),
++            gate: Mutex::new(()),
++        })))
++    }
++
++    /// Every mutation re-reads under a cross-process flock. Atomic replacement
++    /// plus file/directory fsync survives a killed writer or machine restart.
++    fn mutate<T>(
++        &self,
++        operation: impl FnOnce(&mut Document) -> Result<T, String>,
++    ) -> Result<T, String> {
++        let _gate = self
++            .0
++            .gate
++            .lock()
++            .map_err(|_| "清理记录锁失败 / Cleanup journal lock failed")?;
++        let name = stem(&self.0.device)?;
++        private_directory(&self.0.directory, false)?;
++        let lock = private_file(&self.0.directory.join(format!("{name}.lock")), true)
++            .map_err(|_| "无法打开清理记录锁 / Cannot open cleanup record lock")?;
++        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
++            return Err(
++                "清理记录正在修改，请重试 / Cleanup records are busy; retry shortly".into(),
++            );
++        }
++        let mut document = read(&self.0.directory, &self.0.device)?;
++        let result = operation(&mut document)?;
++        let bytes = serde_json::to_vec(&document)
++            .map_err(|_| "无法编码清理记录 / Cannot encode cleanup records")?;
++        if bytes.len() as u64 > LIMIT {
++            return Err("清理记录超出大小限制 / Cleanup records exceed size limit".into());
++        }
++        let temporary = self
++            .0
++            .directory
++            .join(format!(".{name}.{}.tmp", super::super::wire::uuid()));
++        let saved = (|| {
++            let mut file = OpenOptions::new()
++                .write(true)
++                .create_new(true)
++                .mode(0o600)
++                .custom_flags(libc::O_NOFOLLOW)
++                .open(&temporary)?;
++            file.write_all(&bytes)?;
++            file.sync_all()?;
++            std::fs::rename(&temporary, self.0.directory.join(format!("{name}.json")))?;
++            File::open(&self.0.directory)?.sync_all()
++        })();
++        if saved.is_err() {
++            let _ = std::fs::remove_file(&temporary);
++            return Err("无法持久保存清理记录 / Cannot durably save cleanup records".into());
++        }
++        Ok(result)
++    }
++
++    /// Persist intent before OPEN. A crash before its reply leaves an explicit
++    /// unknown operation, rather than permission to claim a later session.
++    pub fn reserve(&self) -> Result<String, String> {
++        self.mutate(|document| {
++            if document.records.len() >= RECORD_LIMIT {
++                return Err("待处理清理记录过多，请先检查 / Too many pending cleanup records; review them first".into());
++            }
++            let id = super::super::wire::uuid();
++            document.records.push(Record { record_id: id.clone(), scope: self.0.scope.clone(),
++                owner: self.0.owner.clone(), started_at_ms: std::time::SystemTime::now()
++                    .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
++                session_id: None, created_at_ms: None });
++            Ok(id)
++        })
++    }
++
++    /// Update only this broker's reserved entry after ownership is acknowledged.
++    pub fn identify(
++        &self,
++        record_id: &str,
++        session: Option<u32>,
++        created: Option<u64>,
++    ) -> Result<(), String> {
++        self.mutate(|document| {
++            let record = document
++                .records
++                .iter_mut()
++                .find(|record| {
++                    record.record_id == record_id
++                        && record.owner == self.0.owner
++                        && record.scope == self.0.scope
++                })
++                .ok_or("清理记录已丢失 / Cleanup ownership record is missing")?;
++            record.session_id = session;
++            record.created_at_ms = created;
++            Ok(())
++        })
++    }
++
++    /// Clearing follows confirmed cleanup. Failures leave the record retryable.
++    pub fn forget(&self, record_id: &str) -> Result<(), String> {
++        self.mutate(|document| {
++            document
++                .records
++                .retain(|record| record.record_id != record_id);
++            Ok(())
++        })
++    }
++
++    /// Explicit KILL already authorizes the chosen ids; remove their matching
++    /// current-account records, including records missing a creation timestamp.
++    pub fn closed(&self, ids: &[u32]) -> Result<(), String> {
++        self.mutate(|document| {
++            document.records.retain(|record| {
++                record.scope != self.0.scope
++                    || !record.session_id.is_some_and(|id| ids.contains(&id))
++            });
++            Ok(())
++        })
++    }
++
++    /// Read explicit review metadata offline without creating directories or files.
++    pub fn inspect(directory: &Path, device: &str) -> Result<Value, String> {
++        let document = read(directory, device)?;
++        let records: Vec<_> = document
++            .records
++            .iter()
++            .map(|record| {
++                let phase=match (record.session_id,record.created_at_ms) {
++                    (None,_)=>"open_unconfirmed",
++                    (Some(_),None)=>"session_id_only",
++                    (Some(_),Some(_))=>"identity_recorded",
++                };
++                json!({
++                    "record_id":record.record_id,"session_id":record.session_id,
++                    "created_at_ms":record.created_at_ms,"started_at_ms":record.started_at_ms,"phase":phase
++                })
++            })
++            .collect();
++        Ok(json!({"device_id":device,"remote_checked":false,"records":records}))
++    }
++
++    /// The caller serializes OPEN/attachment and management operations. Current
++    /// broker entries are protected; old candidates are checked before KILL.
++    /// Bound the whole pass
++    /// so a dead transport cannot hold startup or disconnect indefinitely.
++    pub async fn recover(&self, terminal: &Terminal) -> Result<Report, String> {
++        let records = read(&self.0.directory, &self.0.device)?.records;
++        let mut report = Report::default();
++        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
++        for (index, record) in records.iter().enumerate() {
++            let reason = if record.owner == self.0.owner {
++                "current_broker"
++            } else if record.scope != self.0.scope {
++                "different_identity"
++            } else if record.session_id.is_none() {
++                "ownership_unconfirmed"
++            } else {
++                ""
++            };
++            if !reason.is_empty() {
++                report.pending.push(pending(record, reason));
++                continue;
++            }
++            match tokio::time::timeout_at(deadline, self.recover_one(terminal, record)).await {
++                Ok(Ok((true, _))) => report.removed.push(record.session_id.unwrap()),
++                Ok(Ok((false, reason @ ("already_absent" | "id_reused")))) => {
++                    report.resolved.push(pending(record, reason))
++                }
++                Ok(Ok((false, reason))) => report.pending.push(pending(record, reason)),
++                Ok(Err(error)) => return Err(error),
++                Err(_) => {
++                    report.pending.push(pending(record, "recovery_timed_out"));
++                    report.pending.extend(
++                        records[index + 1..]
++                            .iter()
++                            .map(|record| pending(record, "not_checked")),
++                    );
++                    break;
++                }
++            }
++        }
++        Ok(report)
++    }
++
++    async fn recover_one(
++        &self,
++        terminal: &Terminal,
++        record: &Record,
++    ) -> Result<(bool, &'static str), String> {
++        let session = record.session_id.unwrap();
++        let rows = match terminal.list_sessions().await {
++            Ok(rows) => rows,
++            Err(_) => return Ok((false, "transport_unavailable")),
++        };
++        let matches: Vec<_> = rows
++            .iter()
++            .filter(|row| row["session_id"].as_u64() == Some(session as u64))
++            .collect();
++        if matches.is_empty() {
++            self.forget(&record.record_id)?;
++            return Ok((false, "already_absent"));
++        }
++        let Some(created) = record.created_at_ms else {
++            return Ok((false, "missing_identity"));
++        };
++        if matches.len() != 1
++            || matches[0]["created_at_ms"]
++                .as_u64()
++                .filter(|n| *n != 0)
++                .is_none()
++        {
++            return Ok((false, "missing_identity"));
++        }
++        if matches[0]["created_at_ms"].as_u64() != Some(created) {
++            self.forget(&record.record_id)?;
++            return Ok((false, "id_reused"));
++        }
++        if matches[0]["state"] != "detached" {
++            return Ok((false, "session_in_use_or_unknown"));
++        }
++        let killed = terminal.kill(session).await;
++        // The reply can be lost after deletion. Inspect the inventory before
++        // clearing ownership; cancellation keeps the durable record retryable.
++        let after = match terminal.list_sessions().await {
++            Ok(rows) => rows,
++            Err(_) => return Ok((false, "deletion_unconfirmed")),
++        };
++        let matches: Vec<_> = after
++            .iter()
++            .filter(|row| row["session_id"].as_u64() == Some(session as u64))
++            .collect();
++        if matches.is_empty() {
++            self.forget(&record.record_id)?;
++            return Ok((true, "removed"));
++        }
++        if matches.iter().all(|row| {
++            row["created_at_ms"]
++                .as_u64()
++                .is_some_and(|n| n != 0 && n != created)
++        }) {
++            self.forget(&record.record_id)?;
++            return Ok((false, "id_reused"));
++        }
++        Ok((
++            false,
++            if killed.is_ok() {
++                "deletion_unconfirmed"
++            } else {
++                "cleanup_failed"
++            },
++        ))
++    }
++}
++
++/// Project the allowed review fields; keep account fingerprints and owner nonces private.
++fn pending(record: &Record, reason: &str) -> Value {
++    json!({"record_id":record.record_id,"session_id":record.session_id,
++        "created_at_ms":record.created_at_ms,"reason":reason})
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/src/viewer/tools/recovery/tests.rs b/src/viewer/tools/recovery/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e62d768eeee45c0b208ea15d9bbdd5fd7c325a7
+--- /dev/null
++++ b/src/viewer/tools/recovery/tests.rs
+@@ -0,0 +1,407 @@
++//! Real private files and process termination surround a simulated TERM host.
++//! No UU account, remote commands, screen or user terminal is accessed.
++use super::super::{terminal, Packet, Send, Transport, BINARY};
++use super::*;
++use std::os::unix::fs::{symlink, PermissionsExt};
++use tokio::sync::mpsc;
++
++/// Each scenario owns a private journal directory with synthetic identities only.
++struct Directory(PathBuf);
++
++impl Directory {
++    fn new() -> Self {
++        let path =
++            std::env::temp_dir().join(format!("uu-recovery-{}", super::super::super::wire::uuid()));
++        std::fs::DirBuilder::new()
++            .mode(0o700)
++            .create(&path)
++            .unwrap();
++        Self(path)
++    }
++
++    fn journal(&self) -> Journal {
++        Journal::open(
++            &self.0,
++            "aaaaaaaaaaaaaaaa",
++            "synthetic-user",
++            "synthetic-controller",
++        )
++        .unwrap()
++    }
++}
++
++impl Drop for Directory {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++/// Preserve real TERM encoding while replacing the external UU data channel.
++struct Sender(mpsc::Sender<Packet>);
++
++#[async_trait::async_trait]
++impl Send for Sender {
++    async fn send(&self, channel: usize, bytes: Vec<u8>) -> Result<(), String> {
++        self.0
++            .send((channel, bytes))
++            .await
++            .map_err(|_| "Synthetic host closed".into())
++    }
++}
++
++/// LIST reflects mutable metadata; KILL removes only its selected id. The
++/// fixture rejects every other message, proving recovery never sends OPEN.
++struct Host {
++    terminal: Arc<Terminal>,
++
++    kills: Arc<Mutex<Vec<u32>>>,
++
++    task: tokio::task::JoinHandle<()>,
++}
++
++impl Host {
++    /// The fault switch acknowledges KILL while retaining the session, testing
++    /// that recovery requires inventory confirmation rather than trusting ACK.
++    fn new(rows: Vec<Value>, acknowledge_without_deleting: bool) -> Self {
++        let (sent, mut requests) = mpsc::channel::<Packet>(32);
++        let (replies, receive) = mpsc::channel(32);
++        let (terminal, _events) = Terminal::new(Transport(Arc::new(Sender(sent))), receive);
++        let kills = Arc::new(Mutex::new(Vec::new()));
++        let observed = kills.clone();
++        let task = tokio::spawn(async move {
++            let mut rows = rows;
++            while let Some((channel, bytes)) = requests.recv().await {
++                assert_eq!(channel, BINARY);
++                let frame = crate::terminal::decode(&bytes).unwrap();
++                let (kind, payload) = match frame.kind {
++                    terminal::LIST_REQ => (terminal::LIST_RESP, serde_json::to_vec(&rows).unwrap()),
++                    terminal::KILL_REQ => {
++                        observed.lock().unwrap().push(frame.session);
++                        if !acknowledge_without_deleting {
++                            rows.retain(|row| row["session_id"] != frame.session);
++                        }
++                        (terminal::KILL_RESP, br#"{"code":0}"#.to_vec())
++                    }
++                    _ => panic!("Recovery must only LIST or KILL"),
++                };
++                replies
++                    .send((BINARY, terminal::encode(kind, frame.session, &payload)))
++                    .await
++                    .unwrap();
++            }
++        });
++        Self {
++            terminal: Arc::new(terminal),
++            kills,
++            task,
++        }
++    }
++}
++
++impl Drop for Host {
++    fn drop(&mut self) {
++        self.task.abort();
++    }
++}
++
++/// Prepare a prior synthetic OPEN result; individual tests choose its identity strength.
++fn owned(journal: &Journal, session: u32, created: Option<u64>) -> String {
++    let record = journal.reserve().unwrap();
++    journal.identify(&record, Some(session), created).unwrap();
++    record
++}
++
++/// The actual lifecycle adapter reserves before OPEN, saves the acknowledged
++/// identity before input, and removes its durable entry after normal cleanup.
++#[tokio::test]
++async fn lifecycle_reserves_before_open_and_commits_confirmed_cleanup() {
++    let directory = Directory::new();
++    let registry = super::super::lifecycle::Registry::persistent(
++        &directory.0,
++        "aaaaaaaaaaaaaaaa",
++        "synthetic-user",
++        "synthetic-controller",
++    )
++    .unwrap();
++    let host = Host::new(
++        vec![
++            json!({"session_id":9,"created_at_ms":123,"state":"running","output":"SENTINEL_TERMINAL_CONTENT","shell":"SENTINEL_SHELL_NAME"}),
++        ],
++        false,
++    );
++    let cleanup = super::super::lifecycle::Cleanup::default();
++    cleanup.track(host.terminal.clone(), false, &[]);
++    registry.register(cleanup.clone()).unwrap();
++    let before = read(&directory.0, "aaaaaaaaaaaaaaaa").unwrap();
++    assert_eq!(before.records.len(), 1);
++    assert!(before.records[0].session_id.is_none());
++
++    cleanup.opened(9);
++    cleanup.persist_open().unwrap();
++    cleanup.remember_identity().await.unwrap();
++    let opened = read(&directory.0, "aaaaaaaaaaaaaaaa").unwrap();
++    assert_eq!(opened.records[0].session_id, Some(9));
++    assert_eq!(opened.records[0].created_at_ms, Some(123));
++    let saved = std::fs::read_to_string(
++        directory
++            .0
++            .join(format!("{}.json", stem("aaaaaaaaaaaaaaaa").unwrap())),
++    )
++    .unwrap();
++    assert!(!saved.contains("SENTINEL"));
++    cleanup.finish().await.unwrap();
++    assert_eq!(*host.kills.lock().unwrap(), vec![9]);
++    assert!(read(&directory.0, "aaaaaaaaaaaaaaaa")
++        .unwrap()
++        .records
++        .is_empty());
++}
++
++/// An OPEN that reuses an existing id becomes attachment only. Its initial
++/// durable intent must be removed without granting recovery ownership.
++#[tokio::test]
++async fn reused_open_never_leaves_a_recovery_deletion_record() {
++    let directory = Directory::new();
++    let registry = super::super::lifecycle::Registry::persistent(
++        &directory.0,
++        "aaaaaaaaaaaaaaaa",
++        "synthetic-user",
++        "synthetic-controller",
++    )
++    .unwrap();
++    let host = Host::new(vec![], false);
++    let cleanup = super::super::lifecycle::Cleanup::default();
++    cleanup.track(host.terminal.clone(), false, &[json!({"session_id":9})]);
++    registry.register(cleanup.clone()).unwrap();
++    cleanup.opened(9);
++    cleanup.persist_open().unwrap();
++    assert!(read(&directory.0, "aaaaaaaaaaaaaaaa")
++        .unwrap()
++        .records
++        .is_empty());
++    assert!(host.kills.lock().unwrap().is_empty());
++}
++
++/// A task may exit while this machine is offline. Absence resolves its record
++/// without sending KILL, while the current broker's live entries stay protected.
++#[tokio::test]
++async fn absent_sessions_resolve_without_kill_and_live_records_are_skipped() {
++    let directory = Directory::new();
++    owned(&directory.journal(), 9, Some(123));
++    let journal = directory.journal();
++    owned(&journal, 10, Some(456));
++    let host = Host::new(vec![], false);
++    let report = journal.recover(&host.terminal).await.unwrap();
++    assert_eq!(report.resolved[0]["reason"], "already_absent");
++    assert_eq!(report.pending[0]["reason"], "current_broker");
++    assert!(host.kills.lock().unwrap().is_empty());
++    assert_eq!(
++        read(&directory.0, "aaaaaaaaaaaaaaaa")
++            .unwrap()
++            .records
++            .len(),
++        1
++    );
++}
++
++/// A silent transport cannot stall broker startup forever or erase its pending
++/// entry. Tokio's clock advances the real eight-second recovery deadline.
++#[tokio::test(start_paused = true)]
++async fn recovery_timeout_preserves_the_durable_record() {
++    let directory = Directory::new();
++    owned(&directory.journal(), 9, Some(123));
++    let (sent, _requests) = mpsc::channel(4);
++    let (_replies, receive) = mpsc::channel(4);
++    let (terminal, _events) = Terminal::new(Transport(Arc::new(Sender(sent))), receive);
++    let report = directory.journal().recover(&terminal).await.unwrap();
++    assert_eq!(report.pending[0]["reason"], "recovery_timed_out");
++    assert_eq!(
++        read(&directory.0, "aaaaaaaaaaaaaaaa")
++            .unwrap()
++            .records
++            .len(),
++        1
++    );
++}
++
++/// A real killed child has no opportunity to run Drop or delete records. Its
++/// replacement deletes only the matched detached orphan, preserving old work.
++#[tokio::test]
++async fn ownership_survives_sigkill_and_recovers_on_a_new_process() {
++    const CHILD: &str = "UU_RECOVERY_TEST_CHILD_DIRECTORY";
++    if let Some(directory) = std::env::var_os(CHILD) {
++        let journal = Journal::open(
++            Path::new(&directory),
++            "aaaaaaaaaaaaaaaa",
++            "synthetic-user",
++            "synthetic-controller",
++        )
++        .unwrap();
++        owned(&journal, 9, Some(123));
++        std::fs::write(Path::new(&directory).join("ready"), b"ready").unwrap();
++        loop {
++            std::thread::park();
++        }
++    }
++    let directory = Directory::new();
++    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
++        .args(["--exact", "viewer::tools::recovery::tests::ownership_survives_sigkill_and_recovers_on_a_new_process"])
++        .env(CHILD, &directory.0).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
++        .spawn().unwrap();
++    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
++    while !directory.0.join("ready").exists() && std::time::Instant::now() < deadline {
++        std::thread::sleep(std::time::Duration::from_millis(10));
++    }
++    let ready = directory.0.join("ready").exists();
++    child.kill().unwrap();
++    child.wait().unwrap();
++    assert!(ready, "child must persist ownership before being killed");
++
++    let host = Host::new(
++        vec![
++            json!({"session_id":7,"created_at_ms":55,"state":"detached"}),
++            json!({"session_id":9,"created_at_ms":123,"state":"detached"}),
++        ],
++        false,
++    );
++    let report = directory.journal().recover(&host.terminal).await.unwrap();
++    assert_eq!(report.removed, vec![9]);
++    assert_eq!(*host.kills.lock().unwrap(), vec![9]);
++    assert!(report.pending.is_empty());
++    assert!(read(&directory.0, "aaaaaaaaaaaaaaaa")
++        .unwrap()
++        .records
++        .is_empty());
++}
++
++/// Reused ids resolve the old record, while active, unidentified and foreign
++/// records remain visible. None of these cases may authorize KILL.
++#[tokio::test]
++async fn reused_ids_and_uncertain_ownership_never_delete_other_work() {
++    for (created, row, foreign, reason, retained) in [
++        (
++            Some(123),
++            json!({"session_id":9,"created_at_ms":456,"state":"detached"}),
++            false,
++            "id_reused",
++            false,
++        ),
++        (
++            Some(123),
++            json!({"session_id":9,"created_at_ms":123,"state":"running"}),
++            false,
++            "session_in_use_or_unknown",
++            true,
++        ),
++        (
++            None,
++            json!({"session_id":9,"created_at_ms":123,"state":"detached"}),
++            false,
++            "missing_identity",
++            true,
++        ),
++        (
++            Some(123),
++            json!({"session_id":9,"state":"detached"}),
++            false,
++            "missing_identity",
++            true,
++        ),
++        (
++            Some(123),
++            json!({"session_id":9,"created_at_ms":123,"state":"detached"}),
++            true,
++            "different_identity",
++            true,
++        ),
++    ] {
++        let directory = Directory::new();
++        owned(&directory.journal(), 9, created);
++        let journal = if foreign {
++            Journal::open(
++                &directory.0,
++                "aaaaaaaaaaaaaaaa",
++                "other-user",
++                "synthetic-controller",
++            )
++            .unwrap()
++        } else {
++            directory.journal()
++        };
++        let host = Host::new(vec![row], false);
++        let report = journal.recover(&host.terminal).await.unwrap();
++        assert!(host.kills.lock().unwrap().is_empty());
++        let outcomes = if retained {
++            report.pending
++        } else {
++            report.resolved
++        };
++        assert_eq!(outcomes[0]["reason"], reason);
++        assert_eq!(
++            !read(&directory.0, "aaaaaaaaaaaaaaaa")
++                .unwrap()
++                .records
++                .is_empty(),
++            retained
++        );
++    }
++}
++
++/// A missing OPEN reply cannot be replaced by a later singleton inventory, and
++/// a positive KILL reply alone does not prove that deletion actually completed.
++#[tokio::test]
++async fn unacknowledged_open_and_unconfirmed_delete_remain_pending() {
++    let directory = Directory::new();
++    directory.journal().reserve().unwrap();
++    owned(&directory.journal(), 9, Some(123));
++    let host = Host::new(
++        vec![json!({"session_id":9,"created_at_ms":123,"state":"detached"})],
++        true,
++    );
++    let report = directory.journal().recover(&host.terminal).await.unwrap();
++    assert_eq!(report.pending.len(), 2);
++    assert_eq!(report.pending[0]["reason"], "ownership_unconfirmed");
++    assert_eq!(report.pending[1]["reason"], "deletion_unconfirmed");
++    assert_eq!(
++        read(&directory.0, "aaaaaaaaaaaaaaaa")
++            .unwrap()
++            .records
++            .len(),
++        2
++    );
++}
++
++/// Inspection is offline and creates no state. Unsafe or corrupt files fail
++/// with redacted errors, preserving the original contents for investigation.
++#[test]
++fn inspection_rejects_unsafe_or_corrupt_files_without_rewriting_them() {
++    let directory = Directory::new();
++    let absent = directory.0.join("absent");
++    assert_eq!(
++        Journal::inspect(&absent, "aaaaaaaaaaaaaaaa").unwrap()["records"],
++        json!([])
++    );
++    assert!(!absent.exists());
++    let path = directory
++        .0
++        .join(format!("{}.json", stem("aaaaaaaaaaaaaaaa").unwrap()));
++    std::fs::write(&path, b"SENTINEL_PRIVATE_CONTENT").unwrap();
++    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
++    assert!(!Journal::inspect(&directory.0, "aaaaaaaaaaaaaaaa")
++        .unwrap_err()
++        .contains("SENTINEL_PRIVATE_CONTENT"));
++    assert_eq!(std::fs::read(&path).unwrap(), b"SENTINEL_PRIVATE_CONTENT");
++    assert!(Journal::open(
++        &directory.0,
++        "aaaaaaaaaaaaaaaa",
++        "synthetic-user",
++        "synthetic-controller"
++    )
++    .is_err());
++    std::fs::remove_file(&path).unwrap();
++    let target = directory.0.join("private");
++    std::fs::write(&target, b"{}").unwrap();
++    symlink(&target, &path).unwrap();
++    assert!(Journal::inspect(&directory.0, "aaaaaaaaaaaaaaaa").is_err());
++    assert!(path.is_symlink());
++}
 diff --git a/src/viewer/tools/ssh.rs b/src/viewer/tools/ssh.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..b56505d818da037d62e69ecbd3d217f7b48b5742
@@ -1818,10 +2895,10 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..9ea9b3570eec4e47f672fd163ea215a5
  }
  
 diff --git a/src/viewer/tools/terminal_ipc.rs b/src/viewer/tools/terminal_ipc.rs
-index addf567fdd4aa99a4992025e14d3016222a0be34..5a8a264b1c2368ab1546b363939b21dba95c4c9c 100644
+index addf567fdd4aa99a4992025e14d3016222a0be34..be2e7e112461d93c31b9bad7942c828138e0a501 100644
 --- a/src/viewer/tools/terminal_ipc.rs
 +++ b/src/viewer/tools/terminal_ipc.rs
-@@ -1,59 +1,411 @@
+@@ -1,59 +1,444 @@
 -//! Local TTY clients share the list process's Terminal; no cloud credentials cross IPC.
 -use super::{terminal::{Terminal,Event},cli};
 -use std::{path::{Path,PathBuf},sync::Arc};
@@ -1907,6 +2984,10 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..5a8a264b1c2368ab1546b363939b21db
 +    Kill(Vec<u32>),
 +
 +    Killed(Vec<u32>),
++
++    Recover,
++
++    Recovery(serde_json::Value),
 +
 +    /// Stop the shared connection only when no local clients remain.
 +    Disconnect,
@@ -2084,7 +3165,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..5a8a264b1c2368ab1546b363939b21db
 +        let active = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
 +        let mut clients = JoinSet::new();
 +        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-+        let (stop, mut stopping) = mpsc::channel::<UnixStream>(4);
++        let (stop, mut stopping) = mpsc::channel::<(UnixStream, bool)>(4);
 +        let mut idle = tokio::time::Instant::now() + idle_timeout;
 +        loop {
 +            tokio::select! {
@@ -2097,13 +3178,14 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..5a8a264b1c2368ab1546b363939b21db
 +                    clients.spawn(async move{
 +                        let first=tokio::time::timeout(super::TIMEOUT,read(&mut socket)).await;
 +                        match first {
-+                            Ok(Ok(Message::Disconnect))=>{drop(presence);let _=stop.send(socket).await;},
++                            Ok(Ok(Message::Disconnect))=>{drop(presence);let _=stop.send((socket,false)).await;},
++                            Ok(Ok(Message::Recover))=>{drop(presence);let _=stop.send((socket,true)).await;},
 +                            Ok(Ok(first))=>{let _presence=presence;let _=serve_first(socket,first,t,opening,active,output,Some(registry)).await;},
 +                            _=>{},
 +                        }
 +                    });
 +                },
-+                Some(mut socket)=stopping.recv()=>{
++                Some((mut socket,recover))=stopping.recv()=>{
 +                    if live.load(std::sync::atomic::Ordering::SeqCst)!=0 {
 +                        let _=write(&mut socket,&Message::Failure("仍有本地客户端正在使用连接；请先关闭对应终端或会话 / Local clients are still using this connection; close their terminals or sessions first".into())).await;
 +                        continue;
@@ -2116,6 +3198,20 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..5a8a264b1c2368ab1546b363939b21db
 +                        if !matches!(result,Ok(Ok(()))) {
 +                            if let Some(id)=cleanup.owned(){pending_sessions.push(id);}else{ownership_unconfirmed=true;}
 +                        }
++                    }
++                    let recovery=match registry.recover(&t).await {
++                        Ok(report)=>report,
++                        Err(error)=>{let _=write(&mut socket,&Message::Failure(error)).await;continue;},
++                    };
++                    if recover {
++                        let _=write(&mut socket,&Message::Recovery(recovery.value())).await;
++                        idle=tokio::time::Instant::now()+idle_timeout;
++                        continue;
++                    }
++                    for entry in &recovery.pending {
++                        if let Some(id)=entry["session_id"].as_u64().and_then(|id|u32::try_from(id).ok()) {
++                            if !pending_sessions.contains(&id){pending_sessions.push(id);}
++                        }else{ownership_unconfirmed=true;}
 +                    }
 +                    let response=Message::Disconnected{cleanup_confirmed:pending_sessions.is_empty()&&!ownership_unconfirmed,pending_sessions,ownership_unconfirmed};
 +                    let _=write(&mut socket,&response).await;
@@ -2213,6 +3309,9 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..5a8a264b1c2368ab1546b363939b21db
 +                        }
 +                    }
 +                }
++                if let Some(registry) = &registry {
++                    registry.closed(ids)?;
++                }
 +                Ok::<_, String>(())
 +            }
 +            .await;
@@ -2245,13 +3344,24 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..5a8a264b1c2368ab1546b363939b21db
 +            return Err("This host uses legacy session addressing; another terminal cannot be opened safely".into())
 +        }
 +        if let Some(registry)=&registry {
++            if session.is_none() {
++                let recovered=registry.recover(&t).await?;
++                let pending=recovered.pending.iter().filter(|entry|entry["reason"]!="current_broker").count();
++                if pending!=0 {log::warn!("Terminal recovery has pending records: count={pending}");}
++            }
 +            let before=if session.is_none(){t.list_sessions().await?}else{Vec::new()};
 +            cleanup.track(t.clone(),session.is_some(),&before);
-+            registry.register(cleanup.clone());
++            registry.register(cleanup.clone())?;
 +        }
          let id=match session{Some(id)=>t.attach(id,cols,rows).await?,None=>t.open(cols,rows).await?};
 -        active.lock().unwrap().insert(id);id
-+        if registry.is_some(){cleanup.opened(id);cleanup.identify().await?;}
++        if let Some(registry)=&registry {
++            cleanup.opened(id);
++            if let Some(existing)=session {registry.preserve_attachment(existing)?;}
++            cleanup.persist_open()?;
++            cleanup.identify().await?;
++            cleanup.remember_identity().await?;
++        }
 +        active.lock().unwrap().insert(id);
 +        Ok::<_,String>(id)
 +    }.await;
@@ -2268,12 +3378,12 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..5a8a264b1c2368ab1546b363939b21db
 +            let _ = write(&mut socket, &Message::Failure(error.clone())).await;
 +            return Err(error);
 +        }
-     };
--    let _active=Active{id,sessions:active};
++    };
 +    let _active = Active {
 +        id,
 +        sessions: active,
-+    };
+     };
+-    let _active=Active{id,sessions:active};
 +    let (mut r, mut w) = tokio::io::split(socket);
      let result=async{
 -        write(&mut socket,&Message::Ready(id)).await?;
@@ -2283,7 +3393,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..5a8a264b1c2368ab1546b363939b21db
          let _reader=super::Abort(tokio::spawn(async move{loop{
              let message=read(&mut r).await;let failed=message.is_err();
              if tx.send(message).await.is_err() || failed{break}
-@@ -71,82 +423,923 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
+@@ -71,82 +456,980 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
              },
          }}Ok(())
      }.await;
@@ -2611,15 +3721,8 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..5a8a264b1c2368ab1546b363939b21db
 +            let _relay = super::super::Abort(tokio::spawn(async move {
 +                while let Some(e) = events.recv().await {
 +                    let _ = sender.send(e);
-                 }
-             }));
--            let opening=Arc::new(Mutex::new(()));let active:Sessions=Default::default();let mut clients=Vec::new();let mut tasks=Vec::new();
--            for _ in 0..2{
--                let(mut client,server)=tokio::io::duplex(4096);
--                let(t,opening,active,events)=(t.clone(),opening.clone(),active.clone(),output.subscribe());
--                tasks.push(tokio::spawn(serve(server,t,opening,active,events)));
--                write(&mut client,&Message::Open{session:None,cols:80,rows:24}).await.unwrap();
--                let Message::Ready(id)=read(&mut client).await.unwrap()else{panic!()};clients.push((client,id));
++                }
++            }));
 +            let (closed, mut closes) = mpsc::channel(8);
 +            let _host = super::super::Abort(tokio::spawn(async move {
 +                let mut next = 40;
@@ -2639,8 +3742,15 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..5a8a264b1c2368ab1546b363939b21db
 +                        _ => panic!("Unexpected remote request"),
 +                    };
 +                    input.send((BINARY, reply)).await.unwrap();
-+                }
-+            }));
+                 }
+             }));
+-            let opening=Arc::new(Mutex::new(()));let active:Sessions=Default::default();let mut clients=Vec::new();let mut tasks=Vec::new();
+-            for _ in 0..2{
+-                let(mut client,server)=tokio::io::duplex(4096);
+-                let(t,opening,active,events)=(t.clone(),opening.clone(),active.clone(),output.subscribe());
+-                tasks.push(tokio::spawn(serve(server,t,opening,active,events)));
+-                write(&mut client,&Message::Open{session:None,cols:80,rows:24}).await.unwrap();
+-                let Message::Ready(id)=read(&mut client).await.unwrap()else{panic!()};clients.push((client,id));
 +            let opening = Arc::new(Mutex::new(()));
 +            let active: Sessions = Default::default();
 +            let mut clients = Vec::new();
@@ -2957,6 +4067,60 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..5a8a264b1c2368ab1546b363939b21db
 +        .unwrap();
 +    }
 +
++    /// Explicit attachment rescues an old owned session. Retire its recovery
++    /// record before returning Ready, then preserve it through detach/recovery.
++    #[tokio::test]
++    async fn explicit_attachment_rescues_a_durably_recorded_session() {
++        tokio::time::timeout(std::time::Duration::from_secs(3), async {
++            use super::super::recovery::Journal;
++            let directory = SocketDirectory::new();
++            let journal = Journal::open(
++                &directory.0,
++                "aaaaaaaaaaaaaaaa",
++                "test-user",
++                "test-controller",
++            )
++            .unwrap();
++            let record = journal.reserve().unwrap();
++            journal.identify(&record, Some(7), Some(123)).unwrap();
++            let mut fixture = ScopedFixture::new(false);
++            fixture.registry = lifecycle::Registry::persistent(
++                &directory.0,
++                "aaaaaaaaaaaaaaaa",
++                "test-user",
++                "test-controller",
++            )
++            .unwrap();
++
++            let (mut client, task, ready) = fixture.open(Some(7)).await;
++            assert!(matches!(
++                ready,
++                Message::ReadyScoped {
++                    session: 7,
++                    owned: None
++                }
++            ));
++            assert_eq!(
++                Journal::inspect(&directory.0, "aaaaaaaaaaaaaaaa").unwrap()["records"],
++                serde_json::json!([])
++            );
++            write(&mut client, &Message::Close).await.unwrap();
++            assert!(matches!(read(&mut client).await, Ok(Message::Closed)));
++            task.await.unwrap().unwrap();
++            let recovered = fixture.registry.recover(&fixture.terminal).await.unwrap();
++            assert!(recovered.pending.is_empty());
++            assert!(fixture.remote.lock().unwrap().contains(&7));
++            assert!(!fixture
++                .trace
++                .lock()
++                .unwrap()
++                .iter()
++                .any(|(kind, _)| *kind == super::super::terminal::KILL_REQ));
++        })
++        .await
++        .unwrap();
++    }
++
 +    /// Legacy hosts returning wire id zero cannot route two concurrent output
 +    /// streams. Reject the second client before sending another OPEN.
 +    #[tokio::test]
@@ -3069,7 +4233,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..5a8a264b1c2368ab1546b363939b21db
 +        }
 +    }
 +
-+    /// Disconnect refuses a live attachment without affecting input/output.
++    /// Disconnect and recovery refuse a live attachment without affecting I/O.
 +    /// Once detached, it stops the broker and preserves the preexisting shell.
 +    #[tokio::test]
 +    async fn explicit_disconnect_requires_idle_and_preserves_existing_sessions() {
@@ -3105,6 +4269,9 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..5a8a264b1c2368ab1546b363939b21db
 +            let mut stop = UnixStream::connect(&path).await.unwrap();
 +            write(&mut stop, &Message::Disconnect).await.unwrap();
 +            assert!(matches!(read(&mut stop).await, Ok(Message::Failure(_))));
++            let mut recover = UnixStream::connect(&path).await.unwrap();
++            write(&mut recover, &Message::Recover).await.unwrap();
++            assert!(matches!(read(&mut recover).await, Ok(Message::Failure(_))));
 +            write(&mut client, &Message::Input(b"still-active".to_vec()))
 +                .await
 +                .unwrap();
@@ -3265,7 +4432,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..5a8a264b1c2368ab1546b363939b21db
      }
  }
 diff --git a/src/viewer/tools/tests.rs b/src/viewer/tools/tests.rs
-index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..e46c7fdc9d6aea0fd8ee198b8f76afda63a2a090 100644
+index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..c5e69bf65e2268bdbf9dbb69d4dc49edc0c73b55 100644
 --- a/src/viewer/tools/tests.rs
 +++ b/src/viewer/tools/tests.rs
 @@ -192,3 +192,292 @@ async fn terminal_kill_acknowledgement_and_empty_refresh(){
@@ -3386,7 +4553,7 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..e46c7fdc9d6aea0fd8ee198b8f76afda
 +    });
 +    assert!(cleanup.finish().await.is_err());
 +    assert_eq!(cleanup.owned(),None);
-+    cleanup.complete();
++    cleanup.complete().unwrap();
 +    drop(terminal);
 +    server.await.unwrap();
 +}
@@ -3440,7 +4607,7 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..e46c7fdc9d6aea0fd8ee198b8f76afda
 +    cleanup.track(terminal.clone(),false,&[serde_json::json!({"session_id":7})]);
 +    assert!(cleanup.finish().await.is_err());
 +    assert_eq!(cleanup.owned(),None);
-+    cleanup.complete();
++    cleanup.complete().unwrap();
 +    drop(terminal);
 +    assert!(out.recv().await.is_none());
 +}
@@ -3503,7 +4670,7 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..e46c7fdc9d6aea0fd8ee198b8f76afda
 +
 +        let initial=cleanup.identify().await;
 +        let final_attempt=cleanup.finish().await;
-+        cleanup.complete();
++        cleanup.complete().unwrap();
 +        drop(terminal);
 +        let requests=server.await.unwrap();
 +
@@ -3535,7 +4702,7 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..e46c7fdc9d6aea0fd8ee198b8f76afda
 +    let result=tokio::time::timeout(Duration::from_millis(30),cleanup.finish()).await;
 +    assert!(matches!(result,Ok(Err(_))),"cleanup must reject the lost observation immediately");
 +    assert!(out.try_recv().is_err(),"cleanup must not send a new inventory query");
-+    cleanup.complete();
++    cleanup.complete().unwrap();
 +    drop(input);
 +}
 +
@@ -3562,7 +4729,7 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..e46c7fdc9d6aea0fd8ee198b8f76afda
 +    assert!(out.recv().await.is_none(),"the local detach key must not be sent as STDIN");
 +}
 diff --git a/src/viewer_main.rs b/src/viewer_main.rs
-index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..0ef61d545f852dbdca4b3a227406dfda19e99d30 100644
+index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..e219bcc7eaad3c5bdae84b75d66f742bc1274285 100644
 --- a/src/viewer_main.rs
 +++ b/src/viewer_main.rs
 @@ -15,7 +15,7 @@ use viewer::clipboard;
@@ -3601,7 +4768,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..0ef61d545f852dbdca4b3a227406dfda
 +        }
 +    }
 +    match run(&args).await {Ok(())=>{},Err(error)=>{use std::io::Write;let _=writeln!(std::io::stderr(),"{error}");std::process::exit(2)}}
-+}
+ }
 +
 +/// Keep existing terminal commands compatible while routing all normal use
 +/// through one per-device broker. Direct cloud connections require an explicit
@@ -3623,12 +4790,12 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..0ef61d545f852dbdca4b3a227406dfda
 +    let mut command=std::process::Command::new(launcher);
 +    command.arg("terminal").args(["--device",&args[1]]).args(options);
 +    Some(command)
- }
++}
 +
  async fn run(args:&[String])->Result<(),String> {
      match args.first().map(String::as_str) {
          None|Some("--help"|"help")=>{println!("{HELP}");Ok(())},
-@@ -39,6 +79,14 @@ async fn run(args:&[String])->Result<(),String> {
+@@ -39,6 +79,30 @@ async fn run(args:&[String])->Result<(),String> {
          }
          #[cfg(uu_gtk)]
          Some("ui") if args.len()==1=> viewer::ui::run(credentials).await,
@@ -3640,10 +4807,26 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..0ef61d545f852dbdca4b3a227406dfda
 +            println!("{}",serde_json::json!(viewer::devices::rows(&data)?));
 +            Ok(())
 +        }
++        Some("cleanup-records") if args.len()==3=> {
++            let directory=std::path::Path::new(&args[1]).join("cleanup");
++            println!("{}",viewer::tools::recovery::Journal::inspect(&directory,&args[2])?);
++            Ok(())
++        }
++        Some("cleanup-forget") if args.len()==4=> {
++            let directory=std::path::Path::new(&args[1]).join("cleanup");
++            let records=viewer::tools::recovery::Journal::inspect(&directory,&args[2])?;
++            if !records["records"].as_array().is_some_and(|rows|rows.iter().any(|row|row["record_id"]==args[3])) {
++                return Err("清理记录不存在 / Cleanup record does not exist".into());
++            }
++            let journal=viewer::tools::recovery::Journal::open(&directory,&args[2],"local-review","local-review")?;
++            journal.forget(&args[3])?;
++            println!("{}",serde_json::json!({"forgotten":args[3],"remote_checked":false,"remote_deleted":false}));
++            Ok(())
++        }
          Some("devices-shape") if args.len()==2=> {
              let method=match args[1].as_str(){"GET"=>reqwest::Method::GET,"POST"=>reqwest::Method::POST,_=>return Err("Device list method must be GET or POST".into())};
              println!("{}",api()?.devices_shape(method).await.map_err(|e|e.to_string())?);
-@@ -63,11 +111,18 @@ async fn run(args:&[String])->Result<(),String> {
+@@ -63,11 +127,18 @@ async fn run(args:&[String])->Result<(),String> {
          }
          Some("power")=>power_command(args).await,
          Some("type")=>type_command(args).await,
@@ -3663,7 +4846,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..0ef61d545f852dbdca4b3a227406dfda
          Some("assist") if args.len()==2=> {
              let code=viewer::assist::read_code(std::io::stdin().lock())?;
              desktop_command(&["connect".into(),args[1].clone(),"false".into(),"-".into(),"echo".into(),"legacy".into()],Some(code)).await.map_err(|e|crate::tr!("协助连接失败：{e}","Assistance connection failed: {e}"))
-@@ -218,7 +273,7 @@ mod cli_tests {
+@@ -218,7 +289,7 @@ mod cli_tests {
      use super::*;
      #[tokio::test]
      async fn invalid_commands_never_fall_through_to_login_or_host_service() {
@@ -3672,7 +4855,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..0ef61d545f852dbdca4b3a227406dfda
              assert!(run(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).await.is_err());
          }
      }
-@@ -256,9 +311,33 @@ mod cli_tests {
+@@ -256,9 +327,33 @@ mod cli_tests {
      }
  }
  
@@ -3707,12 +4890,20 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..0ef61d545f852dbdca4b3a227406dfda
      #[cfg(not(uu_gtk))] if args[0].ends_with("-ui"){return Err("Tool windows require the GTK build".into())}
      let ports=if args[0]=="portmap"{Some((args[2].parse::<u16>().map_err(|_|"Invalid local port")?,args[4].parse::<u16>().map_err(|_|"Invalid target port")?))}else{None};
      if ports.is_some_and(|(_,port)|port==0) || (args[0]=="portmap" && args[3].trim().is_empty()){return Err("Invalid forwarding target".into())}
-@@ -270,23 +349,87 @@ async fn tool_command(args:&[String])->Result<(),String>{
+@@ -266,27 +361,95 @@ async fn tool_command(args:&[String])->Result<(),String>{
+     shape.capture_type=capture;shape.feature_flag.clear();
+     if capture!=5{shape.decoders.clear();shape.display_modes.clear();shape.displays.clear();shape.codecs.clear();}
+     let creds=credentials()?;let api=Api::new(auth::UUAuthClient::new(creds.clone()),auth::BASE_URL);
++    let registry=if args[0]=="terminal-server" {
++        let directory=std::env::var_os("UU_HEADLESS_STATE_DIR").map(std::path::PathBuf::from)
++            .filter(|path|path.is_absolute()).ok_or("Start the shared connection with uu connect")?;
++        viewer::tools::lifecycle::Registry::persistent(&directory.join("cleanup"),&args[1],&creds.user_id,&creds.device_id)?
++    } else {viewer::tools::lifecycle::Registry::default()};
+     let room=api.join(&args[1],false,true).await.map_err(|e|e.to_string())?;
      // Match the existing UI connection framing (9bb42d5); the host tolerates this prefix.
      let options=Options{timeout:Duration::from_secs(12),legacy_prefix:true,ready_policy:ReadyPolicy::EchoOnly,clipboard:clipboard::Bridge::new(false)};
      let mut session=Session::open(&room,&shape,&creds.device_id,&creds.client_id,options,Default::default()).await?;
 +    let cleanup=viewer::tools::lifecycle::Cleanup::default();
-+    let registry=viewer::tools::lifecycle::Registry::default();
      let result=async{
          let(io,rx)=viewer::tools::attach(&session.peer)?;
 -        let ready=async{
@@ -3786,7 +4977,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..0ef61d545f852dbdca4b3a227406dfda
 +            let mut reap=vec!["terminal-kill".into(),args[1].clone()];
 +            reap.extend(pending.iter().map(u32::to_string));
 +            if matches!(tokio::time::timeout(Duration::from_secs(20),Box::pin(tool_command(&reap))).await,Ok(Ok(()))) {
-+                for cleanup in &cleanups{cleanup.complete();}
++                for cleanup in &cleanups{cleanup.complete()?;}
 +                pending.clear();
 +            }
 +        }

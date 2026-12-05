@@ -6,7 +6,7 @@ mod config;
 mod platform;
 mod process;
 
-use cli::{Action, Options};
+use cli::{Action, CleanupMode, Options};
 use config::{Config, Connection};
 use serde_json::{json, Value};
 use std::{
@@ -127,6 +127,31 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
         return targets(&config, options.json);
     }
     let route = connection(&config, &options)?;
+    if let Action::Cleanup(mode @ (CleanupMode::List | CleanupMode::Forget(_))) = &options.action {
+        let mut command = Command::new(root.join("bin/uuremote-viewer"));
+        command
+            .arg(if *mode == CleanupMode::List {
+                "cleanup-records"
+            } else {
+                "cleanup-forget"
+            })
+            .arg(platform::state_directory()?)
+            .arg(&route.device);
+        if let CleanupMode::Forget(record) = mode {
+            command.arg(record);
+        }
+        let mut inspect = || {
+            crate::process::json_output(&mut command, Duration::from_secs(8))
+            .map_err(|_| "清理记录操作失败，请检查目录权限、记录格式及记录 ID / Cleanup record operation failed; check permissions, record format and record ID".into())
+        };
+        let report = if matches!(mode, CleanupMode::Forget(_)) {
+            broker::without_connection(&route.device, inspect)?
+        } else {
+            inspect()?
+        };
+        println!("{report}");
+        return Ok(());
+    }
     if options.action == Action::Disconnect {
         let mut report = broker::disconnect(&route.device)?;
         report["target"] = json!(route.name);
@@ -166,6 +191,20 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
             }
             return Ok(());
         }
+        Action::Cleanup(CleanupMode::Recover) => {
+            let reply = broker::request(&socket, &json!("Recover"), Duration::from_secs(40))?;
+            let mut report = reply
+                .get("Recovery")
+                .cloned()
+                .filter(|value| value["cleanup_confirmed"].is_boolean())
+                .ok_or("后台不支持恢复清理 / Broker does not support cleanup recovery")?;
+            report["target"] = json!(route.name);
+            println!("{report}");
+            if report["cleanup_confirmed"] != true {
+                return Err("仍有待核对的清理记录，请查看 pending / Cleanup records still require review; inspect pending".into());
+            }
+            return Ok(());
+        }
         Action::Attach(id) => {
             command
                 .arg("terminal-local")
@@ -198,7 +237,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
                 command.arg("terminal-local").arg(&socket);
             }
         }
-        Action::Devices | Action::Targets | Action::Disconnect => {
+        Action::Devices | Action::Targets | Action::Disconnect | Action::Cleanup(_) => {
             unreachable!("handled before connection")
         }
     }

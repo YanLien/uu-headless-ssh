@@ -46,6 +46,26 @@ pub fn runtime_directory() -> PathBuf {
     temporary_base().join(format!("uu-headless-{}", unsafe { libc::geteuid() }))
 }
 
+/// Recovery records survive /tmp cleanup and reboot. Explicit overrides are
+/// useful for isolated tests and machines with a separately managed state disk.
+pub fn state_directory() -> Result<PathBuf, String> {
+    let path = if let Some(path) = std::env::var_os("UU_HEADLESS_STATE_DIR") {
+        PathBuf::from(path)
+    } else if cfg!(target_os = "macos") {
+        PathBuf::from(std::env::var_os("HOME").ok_or("Cannot locate local state directory")?)
+            .join("Library/Application Support/uu-headless")
+    } else if let Some(base) = std::env::var_os("XDG_STATE_HOME") {
+        PathBuf::from(base).join("uu-headless")
+    } else {
+        PathBuf::from(std::env::var_os("HOME").ok_or("Cannot locate local state directory")?)
+            .join(".local/state/uu-headless")
+    };
+    if !path.is_absolute() {
+        return Err("状态目录必须使用绝对路径 / State directory must be absolute".into());
+    }
+    Ok(path)
+}
+
 fn linux_login_path() -> Result<PathBuf, String> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)

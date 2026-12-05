@@ -162,6 +162,7 @@ fn spawn(root: &Path, device: &str, socket: &Path, lock: &File) -> Result<Child,
     command
         .args(["terminal-server", device])
         .arg(socket)
+        .env("UU_HEADLESS_STATE_DIR", crate::platform::state_directory()?)
         .env("UU_TERMINAL_LOCK_FD", fd.to_string())
         .env("UU_CONNECTION_LOCK_FD", identity_fd.to_string())
         .stdin(Stdio::null())
@@ -189,6 +190,20 @@ pub(crate) fn ensure(root: &Path, device: &str) -> Result<PathBuf, String> {
         spawn(root, device, &socket, file)
     })?;
     Ok(socket)
+}
+
+/// Local record removal is explicit and runs only while this device's broker
+/// is absent. Holding the same startup flock closes the check/startup race.
+pub(crate) fn without_connection<T>(
+    device: &str,
+    operation: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let (_, lock_path) = runtime_paths(device)?;
+    let lock = private_lock(&lock_path)?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err("连接仍在运行，请先退出终端并断开连接 / Connection is running; close local terminals and disconnect first".into());
+    }
+    operation()
 }
 
 /// Stopping an absent broker is idempotent and never starts one. The per-device

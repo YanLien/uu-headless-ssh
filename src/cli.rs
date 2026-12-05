@@ -10,6 +10,9 @@ pub const HELP: &str = "uu — 通过 UU 连接远端终端 / Remote terminals o
   uu attach TARGET SESSION            接入已有会话 / Attach to an existing session\n\
   uu close TARGET SESSION...          结束指定会话 / End selected sessions\n\
   uu disconnect [TARGET]             关闭空闲共享连接 / Close an idle shared connection\n\
+  uu cleanup [TARGET]                补清确认归属的残留会话 / Recover owned orphaned sessions\n\
+  uu cleanup [TARGET] --list         离线查看清理记录 / Inspect local cleanup records\n\
+  uu cleanup TARGET --forget RECORD  忘记指定本地记录 / Forget a reviewed local record\n\
   uu check [TARGET]                   检查连接，返回 JSON / Check connection as JSON\n\n\
 TARGET 可以是配置别名或 UU 设备 ID；省略时使用默认目标。\n\
 TARGET is a configured alias or UU device ID; omitted targets use the default.\n\
@@ -34,8 +37,19 @@ pub enum Action {
 
     Targets,
 
+    Cleanup(CleanupMode),
+
     /// Compatibility only: select the old Linux-through-Windows destination.
     LegacySsh(bool),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum CleanupMode {
+    Recover,
+
+    List,
+
+    Forget(String),
 }
 
 #[derive(Debug)]
@@ -93,6 +107,23 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         index += 1;
     }
     let (action, target) = match words.as_slice() {
+        ["cleanup"] => (Action::Cleanup(CleanupMode::Recover), None),
+        ["cleanup", "--list"] => (Action::Cleanup(CleanupMode::List), None),
+        ["cleanup", target, "--list"] | ["cleanup", "--list", target] => {
+            (Action::Cleanup(CleanupMode::List), Some((*target).into()))
+        }
+        ["cleanup", target, "--forget", record]
+            if record.len() == 36 && record.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') =>
+        {
+            (
+                Action::Cleanup(CleanupMode::Forget((*record).into())),
+                Some((*target).into()),
+            )
+        }
+        ["cleanup", target] => (
+            Action::Cleanup(CleanupMode::Recover),
+            Some((*target).into()),
+        ),
         ["disconnect"] => (Action::Disconnect, None),
         ["disconnect", target] => (Action::Disconnect, Some((*target).into())),
         ["devices"] => (Action::Devices, None),
@@ -127,7 +158,11 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         .is_some_and(|target| target.starts_with('-'))
         || device.is_some() && target.is_some()
         || device.is_some() && matches!(action, Action::Devices | Action::Targets)
-        || json && !matches!(action, Action::Devices | Action::Targets | Action::Sessions)
+        || json
+            && !matches!(
+                action,
+                Action::Devices | Action::Targets | Action::Sessions | Action::Cleanup(_)
+            )
     {
         return Err(HELP.into());
     }
@@ -160,6 +195,8 @@ mod tests {
             vec!["--config"],
             vec!["devices", "--json", "--json"],
             vec!["ssh", "--device", "a", "--device", "b"],
+            vec!["cleanup", "pc", "--forget", "9"],
+            vec!["cleanup", "pc", "--list", "extra"],
         ] {
             assert!(parse(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_err());
         }
@@ -183,6 +220,27 @@ mod tests {
         assert_eq!(
             parse(&["--check".into()]).unwrap().action,
             Action::LegacySsh(true)
+        );
+    }
+
+    /// Recovery, offline inspection and explicit local-record removal remain
+    /// distinct actions, so inspection cannot accidentally start remote cleanup.
+    #[test]
+    fn cleanup_modes_preserve_offline_and_remote_selection() {
+        let list = parse(&["cleanup", "pc", "--list", "--json"].map(str::to_owned)).unwrap();
+        assert_eq!(list.action, Action::Cleanup(CleanupMode::List));
+        assert_eq!(list.target.as_deref(), Some("pc"));
+        assert!(list.json);
+        assert_eq!(
+            parse(&["cleanup".into()]).unwrap().action,
+            Action::Cleanup(CleanupMode::Recover)
+        );
+        let record = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        assert_eq!(
+            parse(&["cleanup", "pc", "--forget", record].map(str::to_owned))
+                .unwrap()
+                .action,
+            Action::Cleanup(CleanupMode::Forget(record.into()))
         );
     }
 }

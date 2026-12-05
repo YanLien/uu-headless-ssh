@@ -4,6 +4,7 @@ The installed Rust executables, descriptor inheritance and Unix sockets are real
 UU discovery responses, PowerShell and SSH are simulated. No remote session opens.
 """
 import hashlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -59,6 +60,9 @@ class Endpoint:
                     elif message == "Disconnect":
                         write_frame(connection, {"Disconnected": {"cleanup_confirmed": True,
                                                                   "pending_sessions": [], "ownership_unconfirmed": False}})
+                    elif message == "Recover":
+                        write_frame(connection, {"Recovery": {"cleanup_confirmed": True,
+                                                               "removed": [], "resolved": [], "pending": []}})
                     else:
                         assert "Open" in message and message["Open"]["session"] is None
                         write_frame(connection, {"ReadyScoped": {"session": 9, "owned": 9}})
@@ -92,6 +96,62 @@ class Endpoint:
 class TargetCliTests(unittest.TestCase):
     def run_cli(self, *arguments):
         return subprocess.run([str(FRONTEND), *arguments], capture_output=True, text=True, timeout=8)
+
+    def test_cleanup_reuses_connection_without_opening_a_terminal(self):
+        """Recovery uses the existing broker and its management RPC, never Open."""
+        with Endpoint() as endpoint:
+            result = self.run_cli("cleanup", endpoint.device, "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIs(json.loads(result.stdout)["cleanup_confirmed"], True)
+            self.assertEqual(endpoint.messages, ["Ping", "Recover"])
+
+    def test_offline_cleanup_inspection_needs_no_login_and_creates_no_state(self):
+        """A new installation can inspect missing recovery state entirely offline."""
+        with tempfile.TemporaryDirectory(prefix="uu-recovery-", dir=LOCAL_TMP) as temporary:
+            state = Path(temporary) / "absent"
+            environment = dict(os.environ, UU_HEADLESS_STATE_DIR=str(state),
+                               UU_HEADLESS_AUTH_CONFIG=str(Path(temporary) / "no-login"))
+            result = subprocess.run([str(FRONTEND), "cleanup", "a" * 16, "--list", "--json"],
+                                    env=environment, capture_output=True, text=True, timeout=8)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertIs(report["remote_checked"], False)
+            self.assertEqual(report["records"], [])
+            self.assertFalse(state.exists())
+
+    def test_forgetting_a_record_requires_the_connection_to_be_stopped(self):
+        """The device startup flock prevents deleting ownership under a live broker."""
+        with tempfile.TemporaryDirectory(prefix="uu-recovery-", dir=LOCAL_TMP) as temporary:
+            device = uuid.uuid4().hex[:16]
+            directory = Path(temporary) / "cleanup"
+            directory.mkdir(mode=0o700)
+            record = str(uuid.uuid4())
+            path = directory / (hashlib.sha256(device.encode()).hexdigest() + ".json")
+            path.write_text(json.dumps(dict(version=1, device_id=device, records=[dict(
+                record_id=record, owner=str(uuid.uuid4()), scope="b" * 64, started_at_ms=1,
+                session_id=9, created_at_ms=123)])))
+            path.chmod(0o600)
+            before = path.read_bytes()
+            runtime = Path(LOCAL_TMP) / f"uu-headless-{os.geteuid()}"
+            runtime.mkdir(mode=0o700, exist_ok=True)
+            lock_path = runtime / (hashlib.sha256(device.encode()).hexdigest()[:20] + ".lock")
+            lock = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            environment = dict(os.environ, UU_HEADLESS_STATE_DIR=temporary)
+            command = [str(FRONTEND), "cleanup", device, "--forget", record]
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                blocked = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=8)
+                self.assertNotEqual(blocked.returncode, 0)
+                self.assertIn("Connection is running", blocked.stderr)
+                self.assertEqual(path.read_bytes(), before)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=8)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIs(json.loads(result.stdout)["remote_deleted"], False)
+                self.assertEqual(json.loads(path.read_text())["records"], [])
+            finally:
+                os.close(lock)
+                lock_path.unlink()
 
     def test_symlink_entry_resolves_its_installed_configuration(self):
         """Installing the short command elsewhere must not change the config root."""

@@ -684,41 +684,187 @@ index 5cc95bb0116d52c45997e1ee050ae71dc18630a1..bee77f48d62a94badd5501c4949eb2f2
  async fn opus_and_video_tracks_are_received_independently_in_memory() {
      tokio::time::timeout(Duration::from_secs(10),async {
 diff --git a/src/viewer/tools/cli.rs b/src/viewer/tools/cli.rs
-index f574e4fbe66ccbbc662bccae2db9502379d9d638..5ffad5fc77989bd8d3753be17878efcbfd1c8f6d 100644
+index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d109d91f068 100644
 --- a/src/viewer/tools/cli.rs
 +++ b/src/viewer/tools/cli.rs
-@@ -13,10 +13,17 @@ impl Tty {
+@@ -1,73 +1,330 @@
+ //! Command-line adapters; terminal output is intentional user output, never a log.
+ use super::*;
+-use std::os::fd::AsRawFd;
++use std::os::fd::{AsRawFd, FromRawFd};
+ use tokio::io::AsyncWriteExt;
+-struct Tty {fd:i32,saved:libc::termios}
++
++struct Tty {
++    fd: i32,
++
++    saved: libc::termios,
++}
++
+ impl Tty {
+-    fn raw()->Result<Self,String>{
+-        let fd=std::io::stdin().as_raw_fd();let mut saved=unsafe{std::mem::zeroed()};
+-        if unsafe{libc::tcgetattr(fd,&mut saved)}!=0{return Err("Terminal command requires a local TTY".into())}
+-        let mut raw=saved;unsafe{libc::cfmakeraw(&mut raw)};
+-        if unsafe{libc::tcsetattr(fd,libc::TCSANOW,&raw)}!=0{return Err("Cannot set terminal raw mode".into())}Ok(Self{fd,saved})
++    fn raw() -> Result<Self, String> {
++        let fd = std::io::stdin().as_raw_fd();
++        let mut saved = unsafe { std::mem::zeroed() };
++        if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
++            return Err("Terminal command requires a local TTY".into());
++        }
++        let mut raw = saved;
++        unsafe { libc::cfmakeraw(&mut raw) };
++        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
++            return Err("Cannot set terminal raw mode".into());
++        }
++        Ok(Self { fd, saved })
++    }
++}
++
++impl Drop for Tty {
++    fn drop(&mut self) {
++        unsafe {
++            libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
++        }
+     }
  }
- impl Drop for Tty {fn drop(&mut self){unsafe{libc::tcsetattr(self.fd,libc::TCSANOW,&self.saved);}}}
- pub fn size()->(u16,u16){let mut w:libc::winsize=unsafe{std::mem::zeroed()};if unsafe{libc::ioctl(0,libc::TIOCGWINSZ as _,&mut w)}==0{(w.ws_col.max(1),w.ws_row.max(1))}else{(80,24)}}
+-impl Drop for Tty {fn drop(&mut self){unsafe{libc::tcsetattr(self.fd,libc::TCSANOW,&self.saved);}}}
+-pub fn size()->(u16,u16){let mut w:libc::winsize=unsafe{std::mem::zeroed()};if unsafe{libc::ioctl(0,libc::TIOCGWINSZ as _,&mut w)}==0{(w.ws_col.max(1),w.ws_row.max(1))}else{(80,24)}}
 -pub async fn terminal(io:Transport,rx:mpsc::Receiver<Packet>,session:Option<u32>)->Result<(),String>{
 -    let(t,output)=terminal::Terminal::new(io,rx);t.check_env().await?;
 -    let(c,r)=size();let id=match session{Some(id)=>t.attach(id,c,r).await?,None=>t.open(c,r).await?};
 -    let result=terminal_loop(&t,output,id).await;let _=t.close(id).await;result
-+pub async fn terminal(io:Transport,rx:mpsc::Receiver<Packet>,session:Option<u32>,cleanup:lifecycle::Cleanup)->Result<(),String>{
-+    let (terminal,output)=terminal::Terminal::new(io,rx);
-+    let terminal=Arc::new(terminal);
++
++/// Piped SSH input needs no synthetic PTY. Restore the shared descriptor flags
++/// on exit because dup() retains the caller's original open-file description.
++struct LocalInput {
++    file: std::fs::File,
++
++    saved_flags: Option<i32>,
++}
++
++impl LocalInput {
++    fn open(tty: bool) -> Result<Self, String> {
++        use std::os::unix::fs::OpenOptionsExt;
++        if tty {
++            let file = std::fs::OpenOptions::new()
++                .read(true)
++                .custom_flags(libc::O_NONBLOCK)
++                .open("/dev/tty")
++                .map_err(|_| "Cannot open local TTY")?;
++            return Ok(Self {
++                file,
++                saved_flags: None,
++            });
++        }
++        let fd = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 3) };
++        if fd < 0 {
++            return Err("Cannot duplicate SSH input".into());
++        }
++        let file = unsafe { std::fs::File::from_raw_fd(fd) };
++        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
++        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
++            return Err("Cannot read SSH input".into());
++        }
++        Ok(Self {
++            file,
++            saved_flags: Some(flags),
++        })
++    }
++}
++
++impl Drop for LocalInput {
++    fn drop(&mut self) {
++        if let Some(flags) = self.saved_flags {
++            unsafe {
++                libc::fcntl(self.file.as_raw_fd(), libc::F_SETFL, flags);
++            }
++        }
++    }
+ }
++
++pub fn size() -> (u16, u16) {
++    let mut w: libc::winsize = unsafe { std::mem::zeroed() };
++    if unsafe { libc::ioctl(0, libc::TIOCGWINSZ as _, &mut w) } == 0 {
++        (w.ws_col.max(1), w.ws_row.max(1))
++    } else {
++        (80, 24)
++    }
++}
++
++pub async fn terminal(
++    io: Transport,
++    rx: mpsc::Receiver<Packet>,
++    session: Option<u32>,
++    cleanup: lifecycle::Cleanup,
++) -> Result<(), String> {
++    let (terminal, output) = terminal::Terminal::new(io, rx);
++    let terminal = Arc::new(terminal);
 +    terminal.check_env().await?;
-+    let before=if session.is_none(){terminal.list_sessions().await?}else{Vec::new()};
-+    cleanup.track(terminal.clone(),session.is_some(),&before);
-+    let (cols,rows)=size();
-+    let id=match session {Some(id)=>terminal.attach(id,cols,rows).await?,None=>terminal.open(cols,rows).await?};
++    let before = if session.is_none() {
++        terminal.list_sessions().await?
++    } else {
++        Vec::new()
++    };
++    cleanup.track(terminal.clone(), session.is_some(), &before);
++    let (cols, rows) = size();
++    let id = match session {
++        Some(id) => terminal.attach(id, cols, rows).await?,
++        None => terminal.open(cols, rows).await?,
++    };
 +    cleanup.opened(id);
 +    cleanup.identify().await?;
-+    terminal_loop(terminal.as_ref(),output,id).await
- }
++    terminal_loop(terminal.as_ref(), output, id).await
++}
++
  #[async_trait::async_trait]
- pub trait TerminalInput:Sync {
-@@ -28,21 +35,41 @@ impl TerminalInput for terminal::Terminal {
-     async fn write(&self,id:u32,data:&[u8])->Result<(),String>{self.write(id,data).await}
-     async fn resize(&self,id:u32,cols:u16,rows:u16)->Result<(),String>{self.resize(id,cols,rows).await}
+-pub trait TerminalInput:Sync {
+-    async fn write(&self,id:u32,data:&[u8])->Result<(),String>;
+-    async fn resize(&self,id:u32,cols:u16,rows:u16)->Result<(),String>;
++pub trait TerminalInput: Sync {
++    async fn write(&self, id: u32, data: &[u8]) -> Result<(), String>;
++
++    async fn resize(&self, id: u32, cols: u16, rows: u16) -> Result<(), String>;
  }
++
+ #[async_trait::async_trait]
+ impl TerminalInput for terminal::Terminal {
+-    async fn write(&self,id:u32,data:&[u8])->Result<(),String>{self.write(id,data).await}
+-    async fn resize(&self,id:u32,cols:u16,rows:u16)->Result<(),String>{self.resize(id,cols,rows).await}
++    async fn write(&self, id: u32, data: &[u8]) -> Result<(), String> {
++        self.write(id, data).await
++    }
++
++    async fn resize(&self, id: u32, cols: u16, rows: u16) -> Result<(), String> {
++        self.resize(id, cols, rows).await
++    }
+ }
+-pub async fn terminal_loop(t:&impl TerminalInput,mut output:mpsc::Receiver<terminal::Event>,id:u32)->Result<(),String>{
+-    async{
+-        let _tty=Tty::raw()?;
+-        use std::os::unix::fs::OpenOptionsExt;
+-        let input=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/tty").map_err(|_|"Cannot open local TTY")?;
+-        let input=tokio::io::unix::AsyncFd::new(input).map_err(|_|"Cannot watch local TTY")?;let mut stdout=tokio::io::stdout();let mut buf=vec![0;16*1024];
+-        let mut resize=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).map_err(|_|"Cannot watch terminal size")?;
+-        let mut terminate=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|_|"Cannot watch termination")?;
+-        loop{tokio::select!{
+-            _=terminate.recv()=>break,
+-            n=async {
+-                loop {let mut ready=input.readable().await?;
+-                    match ready.try_io(|fd|std::io::Read::read(&mut fd.get_ref(),&mut buf)){Ok(n)=>break n,Err(_)=>continue}
 +
 +/// Ctrl+] ends the local attachment, including for an existing session. Consume
 +/// it here so the shell cannot receive the detach key as remote input.
-+pub async fn forward_terminal_input(t:&impl TerminalInput,id:u32,data:&[u8])->Result<bool,String> {
-+    if data.is_empty() || data.contains(&0x1d) {return Ok(false)}
-+    t.write(id,data).await?;
++pub async fn forward_terminal_input(
++    t: &impl TerminalInput,
++    id: u32,
++    data: &[u8],
++) -> Result<bool, String> {
++    if data.is_empty() || data.contains(&0x1d) {
++        return Ok(false);
++    }
++    t.write(id, data).await?;
 +    Ok(true)
 +}
 +
@@ -737,51 +883,198 @@ index f574e4fbe66ccbbc662bccae2db9502379d9d638..5ffad5fc77989bd8d3753be17878efcb
 +    }
 +}
 +
- pub async fn terminal_loop(t:&impl TerminalInput,mut output:mpsc::Receiver<terminal::Event>,id:u32)->Result<(),String>{
-     async{
-         let _tty=Tty::raw()?;
-         use std::os::unix::fs::OpenOptionsExt;
--        let input=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/tty").map_err(|_|"Cannot open local TTY")?;
--        let input=tokio::io::unix::AsyncFd::new(input).map_err(|_|"Cannot watch local TTY")?;let mut stdout=tokio::io::stdout();let mut buf=vec![0;16*1024];
-+        let mut input=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/tty").map_err(|_|"Cannot open local TTY")?;
-+        let mut stdout=tokio::io::stdout();let mut buf=vec![0;16*1024];
-         let mut resize=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).map_err(|_|"Cannot watch terminal size")?;
-         let mut terminate=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|_|"Cannot watch termination")?;
-         loop{tokio::select!{
-             _=terminate.recv()=>break,
--            n=async {
--                loop {let mut ready=input.readable().await?;
--                    match ready.try_io(|fd|std::io::Read::read(&mut fd.get_ref(),&mut buf)){Ok(n)=>break n,Err(_)=>continue}
--                }
++/// Windows terminals and auto-SSH share the same input/output loop. Check mode
++/// observes output without opening a local TTY, so callers can capture JSON.
++pub async fn terminal_loop(
++    t: &impl TerminalInput,
++    output: mpsc::Receiver<terminal::Event>,
++    id: u32,
++) -> Result<(), String> {
++    terminal_session(t, output, id, None).await.map(|_| ())
++}
++
++pub async fn terminal_session(
++    t: &impl TerminalInput,
++    mut output: mpsc::Receiver<terminal::Event>,
++    id: u32,
++    mut ssh: Option<ssh::Session>,
++) -> Result<Option<serde_json::Value>, String> {
++    let check = ssh.as_ref().is_some_and(|session| session.check);
++    let local_tty = unsafe { libc::isatty(0) } == 1;
++    let _tty = if check || ssh.is_some() && !local_tty {
++        None
++    } else {
++        Some(Tty::raw()?)
++    };
++    let mut input = if check {
++        None
++    } else {
++        Some(LocalInput::open(local_tty)?)
++    };
++    let mut stdout = tokio::io::stdout();
++    let mut buf = vec![0; 16 * 1024];
++    let mut resize = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
++        .map_err(|_| "Cannot watch terminal size")?;
++    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
++        .map_err(|_| "Cannot watch termination")?;
++    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
++        .map_err(|_| "Cannot watch terminal closure")?;
++    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(35);
++    let mut exit = None;
++    loop {
++        tokio::select! {
++            _ = terminate.recv() => break,
++            _ = hangup.recv() => break,
++            _ = tokio::signal::ctrl_c(), if check => break,
++            _ = tokio::time::sleep_until(deadline), if ssh.as_ref().is_some_and(|session| session.check || !session.sent) => {
++                return Err("等待 Windows 或 SSH 超时 / Timed out waiting for Windows or SSH".into());
++            }
++            n = async { read_tty(&mut input.as_mut().unwrap().file, &mut buf).await }, if input.is_some() => {
++                let n = n.map_err(|_| "TTY read failed")?;
++                if !forward_terminal_input(t, id, &buf[..n]).await? { break; }
++            }
++            _ = resize.recv(), if !check => {
++                let (cols, rows) = size();
++                t.resize(id, cols, rows).await?;
++            }
++            event = output.recv() => match event {
++                Some(terminal::Event::Output { session, data }) if session == id => {
++                    if let Some(session) = &mut ssh {
++                        if let Some(command) = session.observe(&data) {
++                            t.write(id, &command).await?;
++                        }
++                    }
++                    if !check {
++                        stdout.write_all(&data).await.map_err(|_| "TTY write failed")?;
++                        stdout.flush().await.map_err(|_| "TTY flush failed")?;
++                    }
+                 }
 -            }=>{let n=n.map_err(|_|"TTY read failed")?;if n==0{break}t.write(id,&buf[..n]).await?;},
-+            n=read_tty(&mut input,&mut buf)=>{let n=n.map_err(|_|"TTY read failed")?;if !forward_terminal_input(t,id,&buf[..n]).await?{break}},
-             _=resize.recv()=>{let(c,r)=size();t.resize(id,c,r).await?;},
-             e=output.recv()=>match e{
-                 Some(terminal::Event::Output{session,data})if session==id=>{stdout.write_all(&data).await.map_err(|_|"TTY write failed")?;stdout.flush().await.map_err(|_|"TTY flush failed")?;},
-@@ -71,3 +98,23 @@ pub async fn portmap(io:Transport,rx:mpsc::Receiver<Packet>,local:u16,host:&str,
-     let result=tokio::select!{r=tokio::signal::ctrl_c()=>r.map_err(|_|"Cannot watch interrupt".to_owned()),_=p.closed()=>Err("Forwarding transport closed".into())};
-     p.remove_rule(id).await?;result
- }
+-            _=resize.recv()=>{let(c,r)=size();t.resize(id,c,r).await?;},
+-            e=output.recv()=>match e{
+-                Some(terminal::Event::Output{session,data})if session==id=>{stdout.write_all(&data).await.map_err(|_|"TTY write failed")?;stdout.flush().await.map_err(|_|"TTY flush failed")?;},
+-                Some(terminal::Event::Exit{session,code})if session==id=>{if code!=0{return Err(format!("Remote shell exited with code {code}"))}break},
+-                Some(terminal::Event::Error{..})|None=>return Err("Terminal session failed".into()),_=>{},
++                Some(terminal::Event::Exit { session, code }) if session == id => {
++                    if code != 0 { return Err(format!("Remote shell exited with code {code}")); }
++                    exit = Some(code);
++                    break;
++                }
++                Some(terminal::Event::Error { .. }) | None => return Err("Terminal session failed".into()),
++                _ => {}
+             }
+-        }}Ok(())
+-    }.await
+-}
+-pub async fn files(io:Transport,rx:mpsc::Receiver<Packet>,args:&[String])->Result<(),String>{
+-    let(f,mut progress)=files::Files::new(io,rx);
+-    let reporter=tokio::spawn(async move{while let Some(p)=progress.recv().await{eprintln!("{} / {} bytes",p.transferred,p.total);}});
+-    let operation=async {match args.first().map(String::as_str){
+-        Some("ls")if args.len()==2=>match f.list_dir(&args[1]).await{Ok(entries)=>{for e in entries{println!("{}",serde_json::json!({"kind":e.kind,"name":e.name,"size":e.size,"path":e.path}));}Ok(())},Err(e)=>Err(e)},
+-        Some("get")if args.len()==3=>f.download(&args[1],&args[2]).await,
+-        Some("put")if args.len()==3=>f.upload(&args[1],&args[2]).await,
+-        _=>Err("files DEVICE ls PATH | get REMOTE LOCAL | put LOCAL REMOTE".into()),
+-    }};
++        }
++    }
++    match ssh {
++        Some(session) => session.finish(exit),
++        None => Ok(None),
++    }
++}
++
++pub async fn files(
++    io: Transport,
++    rx: mpsc::Receiver<Packet>,
++    args: &[String],
++) -> Result<(), String> {
++    let (f, mut progress) = files::Files::new(io, rx);
++    let reporter = tokio::spawn(async move {
++        while let Some(p) = progress.recv().await {
++            eprintln!("{} / {} bytes", p.transferred, p.total);
++        }
++    });
++    let operation = async {
++        match args.first().map(String::as_str) {
++            Some("ls") if args.len() == 2 => match f.list_dir(&args[1]).await {
++                Ok(entries) => {
++                    for e in entries {
++                        println!(
++                            "{}",
++                            serde_json::json!({"kind":e.kind,"name":e.name,"size":e.size,"path":e.path})
++                        );
++                    }
++                    Ok(())
++                }
++                Err(e) => Err(e),
++            },
++            Some("get") if args.len() == 3 => f.download(&args[1], &args[2]).await,
++            Some("put") if args.len() == 3 => f.upload(&args[1], &args[2]).await,
++            _ => Err("files DEVICE ls PATH | get REMOTE LOCAL | put LOCAL REMOTE".into()),
++        }
++    };
+     tokio::pin!(operation);
+-    let result=tokio::select!{r=&mut operation=>r,_=tokio::signal::ctrl_c()=>{f.cancel();operation.await}};
+-    reporter.abort();result
+-}
+-pub async fn portmap(io:Transport,rx:mpsc::Receiver<Packet>,local:u16,host:&str,port:u16)->Result<(),String>{
+-    let p=portmap::PortMap::new(io,rx);let id=p.add_rule("CLI",local,host,port).await?;
+-    eprintln!("Listening on 127.0.0.1:{}",p.status()[0].local_port);
+-    let result=tokio::select!{r=tokio::signal::ctrl_c()=>r.map_err(|_|"Cannot watch interrupt".to_owned()),_=p.closed()=>Err("Forwarding transport closed".into())};
+-    p.remove_rule(id).await?;result
++    let result = tokio::select! {r=&mut operation=>r,_=tokio::signal::ctrl_c()=>{f.cancel();operation.await}};
++    reporter.abort();
++    result
++}
++
++pub async fn portmap(
++    io: Transport,
++    rx: mpsc::Receiver<Packet>,
++    local: u16,
++    host: &str,
++    port: u16,
++) -> Result<(), String> {
++    let p = portmap::PortMap::new(io, rx);
++    let id = p.add_rule("CLI", local, host, port).await?;
++    eprintln!("Listening on 127.0.0.1:{}", p.status()[0].local_port);
++    let result = tokio::select! {r=tokio::signal::ctrl_c()=>r.map_err(|_|"Cannot watch interrupt".to_owned()),_=p.closed()=>Err("Forwarding transport closed".into())};
++    p.remove_rule(id).await?;
++    result
++}
 +
 +/// Inspect or terminate an identified session without sending OPEN. In particular,
 +/// a list request must never allocate another remote shell during cleanup.
-+pub async fn terminal_manage(io:Transport,rx:mpsc::Receiver<Packet>,kill:&[u32])->Result<(),String> {
-+    let (terminal,_events)=terminal::Terminal::new(io,rx);
++pub async fn terminal_manage(
++    io: Transport,
++    rx: mpsc::Receiver<Packet>,
++    kill: &[u32],
++) -> Result<(), String> {
++    let (terminal, _events) = terminal::Terminal::new(io, rx);
 +    if kill.is_empty() {
-+        println!("{}",serde_json::json!(terminal.list_sessions().await?));
++        println!("{}", serde_json::json!(terminal.list_sessions().await?));
 +    } else {
-+        let sessions=terminal.list_sessions().await?;
++        let sessions = terminal.list_sessions().await?;
 +        for id in kill {
-+            if sessions.iter().any(|session|session["session_id"].as_u64()==Some(*id as u64)) {
-+                if let Err(error)=terminal.kill(*id).await {
-+                    if terminal.list_sessions().await?.iter().any(|session|session["session_id"].as_u64()==Some(*id as u64)){return Err(error)}
++            if sessions
++                .iter()
++                .any(|session| session["session_id"].as_u64() == Some(*id as u64))
++            {
++                if let Err(error) = terminal.kill(*id).await {
++                    if terminal
++                        .list_sessions()
++                        .await?
++                        .iter()
++                        .any(|session| session["session_id"].as_u64() == Some(*id as u64))
++                    {
++                        return Err(error);
++                    }
 +                }
 +            }
-+            println!("{}",serde_json::json!({"killed":id}));
++            println!("{}", serde_json::json!({"killed":id}));
 +        }
 +    }
 +    Ok(())
-+}
+ }
 diff --git a/src/viewer/tools/lifecycle.rs b/src/viewer/tools/lifecycle.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..7d5162a4110584f8b29e0e9b2002c8bbe1dd73d9
@@ -962,16 +1255,362 @@ index 0000000000000000000000000000000000000000..7d5162a4110584f8b29e0e9b2002c8bb
 +    }
 +}
 diff --git a/src/viewer/tools/mod.rs b/src/viewer/tools/mod.rs
-index 3fa50362e2245f13bb05859a441eb27b14fa6579..b9175049cb76dc31cbd823dfba17d2f847c9598f 100644
+index 3fa50362e2245f13bb05859a441eb27b14fa6579..4ddab4a7f3efcab101e4aa1e833740f2a3fba178 100644
 --- a/src/viewer/tools/mod.rs
 +++ b/src/viewer/tools/mod.rs
-@@ -1,5 +1,6 @@
+@@ -1,9 +1,11 @@
  //! Tool transports use only this peer's ordered channels; payloads are never logged.
  pub mod terminal;
 +pub mod lifecycle;
  pub mod files;
  pub mod portmap;
  pub mod cli;
+ pub mod terminal_ipc;
++pub mod ssh;
+ use std::{sync::{Arc,Mutex},time::Duration};
+ use tokio::sync::mpsc;
+ use crate::protocol::{decode_wire,WireValue};
+diff --git a/src/viewer/tools/ssh.rs b/src/viewer/tools/ssh.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f63bf9eae385db9a0abe16bcb4c7101ad433d152
+--- /dev/null
++++ b/src/viewer/tools/ssh.rs
+@@ -0,0 +1,335 @@
++//! Auto-SSH observes terminal output only until the PowerShell prompt appears.
++//! It sends input through the existing Rust client: no nested PTY or output log.
++use serde::Deserialize;
++use serde_json::{json, Value};
++use std::{collections::VecDeque, path::Path};
++
++#[derive(Clone, Deserialize)]
++pub struct Target {
++    uu_device_id: String,
++
++    ssh_host: String,
++
++    ssh_user: String,
++
++    ssh_port: u16,
++}
++
++impl Target {
++    pub fn read(path: &Path, device: &str) -> Result<Self, String> {
++        let bytes =
++            std::fs::read(path).map_err(|_| "无法读取 SSH 配置 / Cannot read SSH configuration")?;
++        if bytes.len() > 65536 {
++            return Err("SSH 配置过大 / SSH configuration is too large".into());
++        }
++        let mut target: Self = serde_json::from_slice(&bytes)
++            .map_err(|_| "SSH 配置无效 / Invalid SSH configuration")?;
++        target.uu_device_id = device.to_owned();
++        target.validate()?;
++        Ok(target)
++    }
++
++    fn validate(&self) -> Result<(), String> {
++        let atom = |value: &str, ipv6: bool| {
++            !value.is_empty()
++                && !value.starts_with('-')
++                && value.len() <= 255
++                && value
++                    .bytes()
++                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b) || ipv6 && b == b':')
++        };
++        if self.uu_device_id.len() != 16
++            || !self
++                .uu_device_id
++                .bytes()
++                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
++            || !atom(&self.ssh_host, true)
++            || !atom(&self.ssh_user, false)
++            || self.ssh_port == 0
++        {
++            return Err("UU 或 SSH 目标无效 / Invalid UU or SSH target".into());
++        }
++        Ok(())
++    }
++
++    fn address(&self) -> String {
++        format!("{}@{}", self.ssh_user, self.ssh_host)
++    }
++
++    fn command(&self, check: bool) -> Vec<u8> {
++        let ssh = format!(
++            "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 -p {}",
++            self.ssh_port
++        );
++        if check {
++            // Assemble the marker in PowerShell: echoed input cannot satisfy
++            // the success test before SSH actually returns its exit status.
++            format!("{ssh} -- {} 'hostname; id -un; uname -s'; $uuExit=$LASTEXITCODE; Write-Output ('__UU_CHECK_' + $uuExit + '__'); exit $uuExit\r", self.address()).into_bytes()
++        } else {
++            format!(
++                "{ssh} -tt -- {}; $uuExit=$LASTEXITCODE; exit $uuExit\r",
++                self.address()
++            )
++            .into_bytes()
++        }
++    }
++}
++
++#[derive(Default)]
++enum Escape {
++    #[default]
++    Text,
++
++    Start,
++
++    Csi,
++
++    Osc,
++
++    OscEnd,
++}
++
++/// Streaming ANSI removal handles control sequences split across IPC packets.
++/// Payloads are inspected in memory only and never included in diagnostics.
++impl Escape {
++    fn text(&mut self, byte: u8) -> bool {
++        match self {
++            Self::Text if byte == 27 => *self = Self::Start,
++            Self::Text => return true,
++            Self::Start => {
++                *self = match byte {
++                    b'[' => Self::Csi,
++                    b']' => Self::Osc,
++                    _ => Self::Text,
++                }
++            }
++            Self::Csi if (0x40..=0x7e).contains(&byte) => *self = Self::Text,
++            Self::Osc if byte == 7 => *self = Self::Text,
++            Self::Osc if byte == 27 => *self = Self::OscEnd,
++            Self::OscEnd => *self = if byte == b'\\' { Self::Text } else { Self::Osc },
++            _ => {}
++        }
++        false
++    }
++}
++
++pub struct Session {
++    target: Target,
++
++    pub check: bool,
++
++    pub sent: bool,
++
++    escape: Escape,
++
++    /// Only the last 260 prompt bytes matter, regardless of banner length.
++    prompt: VecDeque<u8>,
++
++    /// Check output is bounded per line; overlong lines are discarded intact.
++    line: Vec<u8>,
++
++    overflow: bool,
++
++    previous: VecDeque<String>,
++
++    identity: Option<(String, String)>,
++
++    marker: bool,
++}
++
++impl Session {
++    pub fn new(target: Target, check: bool) -> Self {
++        Self {
++            target,
++            check,
++            sent: false,
++            escape: Escape::default(),
++            prompt: VecDeque::new(),
++            line: Vec::new(),
++            overflow: false,
++            previous: VecDeque::new(),
++            identity: None,
++            marker: false,
++        }
++    }
++
++    /// Return the SSH command once, then stop parsing interactive output. Check
++    /// mode retains only two identity lines and a bounded result-marker parser.
++    pub fn observe(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
++        if self.sent && !self.check {
++            return None;
++        }
++        let mut command = None;
++        for &byte in bytes {
++            if !self.escape.text(byte) || byte == b'\r' {
++                continue;
++            }
++            if self.check {
++                if byte == b'\n' {
++                    self.finish_line();
++                } else if !self.overflow {
++                    if self.line.len() == 1024 {
++                        self.line.clear();
++                        self.overflow = true;
++                    } else {
++                        self.line.push(byte);
++                    }
++                }
++            }
++            if !self.sent {
++                if byte == b'\n' {
++                    self.prompt.clear();
++                } else {
++                    self.prompt.push_back(byte);
++                    if self.prompt.len() > 260 {
++                        self.prompt.pop_front();
++                    }
++                    if byte == b'>' {
++                        let text: Vec<_> = self.prompt.iter().copied().collect();
++                        if text.windows(2).any(|pair| pair == b"PS") {
++                            self.sent = true;
++                            command = Some(self.target.command(self.check));
++                        }
++                    }
++                }
++            }
++        }
++        command
++    }
++
++    fn finish_line(&mut self) {
++        if !self.overflow {
++            let line = String::from_utf8_lossy(&self.line).into_owned();
++            let atom = |s: &str| {
++                !s.is_empty()
++                    && s.len() <= 255
++                    && s.bytes()
++                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
++            };
++            if line == "Linux"
++                && self.previous.len() == 2
++                && self.previous.iter().all(|line| atom(line))
++            {
++                self.identity = Some((self.previous[0].clone(), self.previous[1].clone()));
++            }
++            if line == "__UU_CHECK_0__" && self.sent {
++                self.marker = true;
++            }
++            self.previous.push_back(line);
++            if self.previous.len() > 2 {
++                self.previous.pop_front();
++            }
++        } else {
++            self.previous.clear();
++        }
++        self.line.clear();
++        self.overflow = false;
++    }
++
++    /// A marker alone is insufficient: the Linux identity and a successful
++    /// remote shell exit must agree. The caller also requires a cleanup ack.
++    pub fn finish(&self, exit: Option<i64>) -> Result<Option<Value>, String> {
++        if !self.check {
++            return Ok(None);
++        }
++        if self.sent && self.marker && exit == Some(0) {
++            if let Some((hostname, user)) = &self.identity {
++                return Ok(Some(
++                    json!({"ok":true,"via_uu_device":self.target.uu_device_id,
++                    "ssh_target":self.target.address(),"hostname":hostname,"user":user,
++                    "system":"Linux","ssh_exit_code":0}),
++                ));
++            }
++        }
++        Err("SSH 身份检查失败或被中断 / SSH identity verification failed or was interrupted".into())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Synthetic destination only; these parser tests never execute SSH or UU.
++    fn target() -> Target {
++        Target {
++            uu_device_id: "a".repeat(16),
++            ssh_host: "example.invalid".into(),
++            ssh_user: "test".into(),
++            ssh_port: 22,
++        }
++    }
++
++    /// A split OSC/CSI prompt triggers exactly one command; subsequent terminal
++    /// output does not grow buffers or repeat full-history ANSI parsing.
++    #[test]
++    fn fragmented_prompt_sends_once_and_stops_interactive_parsing() {
++        let mut session = Session::new(target(), false);
++        for block in [
++            b"\x1b]0;window\x1b".as_slice(),
++            b"\\\x1b[3",
++            b"2mP",
++            b"S C:\\Users\\test",
++        ] {
++            assert!(session.observe(block).is_none());
++        }
++        let command = session.observe(b">\x1b[0m ").unwrap();
++        assert!(command.starts_with(b"ssh -o BatchMode=yes"));
++        assert!(command.ends_with(b"exit $uuExit\r"));
++        let retained = session.prompt.len();
++        assert!(session.observe(&vec![b'x'; 1024 * 1024]).is_none());
++        assert_eq!(session.prompt.len(), retained);
++        assert!(session.line.is_empty());
++    }
++
++    /// Echoing the submitted command cannot pass a check; real identity output,
++    /// a separately emitted marker, and exit zero are all required.
++    #[test]
++    fn verification_requires_identity_marker_and_successful_exit() {
++        let mut session = Session::new(target(), true);
++        let command = session.observe(b"PS C:\\>").unwrap();
++        session.observe(&command);
++        session.observe(b"\r\nlinux-host\r\ntest\r\nLinux\r\n");
++        assert!(session.finish(Some(0)).is_err());
++        for block in [b"__UU_C".as_slice(), b"HECK_0__\r", b"\n"] {
++            session.observe(block);
++        }
++        assert!(session.finish(Some(1)).is_err());
++        assert!(session.finish(None).is_err());
++        assert_eq!(
++            session.finish(Some(0)).unwrap().unwrap()["hostname"],
++            "linux-host"
++        );
++    }
++
++    /// An unbounded banner cannot retain unbounded memory or turn its final
++    /// fragment into a false identity line after truncation.
++    #[test]
++    fn oversized_output_is_bounded_and_does_not_verify() {
++        let mut session = Session::new(target(), true);
++        session.observe(&vec![b'x'; 1024 * 1024]);
++        assert!(session.line.len() <= 1024);
++        assert!(session.prompt.len() <= 260);
++        session.observe(b"host\nuser\nLinux\n__UU_CHECK_0__\n");
++        assert!(session.finish(Some(0)).is_err());
++    }
++
++    /// Configuration cannot inject PowerShell syntax or SSH options.
++    #[test]
++    fn reject_shell_metacharacters_and_option_like_targets() {
++        for value in [
++            "",
++            "-oProxyCommand=x",
++            "host;exit",
++            "host'",
++            "a b",
++            "$(whoami)",
++        ] {
++            let mut target = target();
++            target.ssh_host = value.into();
++            assert!(target.validate().is_err());
++        }
++        let mut target = target();
++        target.ssh_port = 0;
++        assert!(target.validate().is_err());
++    }
++}
 diff --git a/src/viewer/tools/terminal.rs b/src/viewer/tools/terminal.rs
 index 6af986b358655efbf69a2945fba7c6f5374418ee..9ea9b3570eec4e47f672fd163ea215a5646ab194 100644
 --- a/src/viewer/tools/terminal.rs
@@ -1036,7 +1675,7 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..9ea9b3570eec4e47f672fd163ea215a5
  }
  
 diff --git a/src/viewer/tools/terminal_ipc.rs b/src/viewer/tools/terminal_ipc.rs
-index addf567fdd4aa99a4992025e14d3016222a0be34..8a19512d8e9bf9cc87fd81aa19cb8f17218e165d 100644
+index addf567fdd4aa99a4992025e14d3016222a0be34..f63511093b4e1c50aaeaed812af930994ac04475 100644
 --- a/src/viewer/tools/terminal_ipc.rs
 +++ b/src/viewer/tools/terminal_ipc.rs
 @@ -1,59 +1,348 @@
@@ -1055,7 +1694,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..8a19512d8e9bf9cc87fd81aa19cb8f17
 -    serde_json::from_slice(&b).map_err(|_|"Invalid local terminal frame".into())
 +//! Local TTY clients share one terminal transport; no cloud credentials cross IPC.
 +use super::{
-+    cli, lifecycle,
++    cli, lifecycle, ssh,
 +    terminal::{Event, Terminal},
 +};
 +use serde::{Deserialize, Serialize};
@@ -1121,12 +1760,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..8a19512d8e9bf9cc87fd81aa19cb8f17
 +    Closed,
 +
 +    Failure(String),
- }
--async fn write(w:&mut (impl AsyncWrite+Unpin),m:&Message)->Result<(),String>{
--    let b=serde_json::to_vec(m).map_err(|_|"Invalid local terminal frame")?;
--    if b.len()>MAX{return Err("Local terminal frame limit".into())}
--    w.write_u32(b.len() as u32).await.map_err(|_|"Local terminal closed")?;
--    w.write_all(&b).await.map_err(|_|"Local terminal closed".into())
++}
 +
 +async fn read(r: &mut (impl AsyncRead + Unpin)) -> Result<Message, String> {
 +    let n = r.read_u32().await.map_err(|_| "Local terminal closed")? as usize;
@@ -1152,8 +1786,11 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..8a19512d8e9bf9cc87fd81aa19cb8f17
 +        .await
 +        .map_err(|_| "Local terminal closed".into())
  }
--pub struct Server {dir:PathBuf,pub path:PathBuf,listener:UnixListener}
--impl Drop for Server {fn drop(&mut self){let _=std::fs::remove_file(&self.path);let _=std::fs::remove_dir(&self.dir);}}
+-async fn write(w:&mut (impl AsyncWrite+Unpin),m:&Message)->Result<(),String>{
+-    let b=serde_json::to_vec(m).map_err(|_|"Invalid local terminal frame")?;
+-    if b.len()>MAX{return Err("Local terminal frame limit".into())}
+-    w.write_u32(b.len() as u32).await.map_err(|_|"Local terminal closed")?;
+-    w.write_all(&b).await.map_err(|_|"Local terminal closed".into())
 +
 +pub struct Server {
 +    dir: PathBuf,
@@ -1161,7 +1798,9 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..8a19512d8e9bf9cc87fd81aa19cb8f17
 +    pub path: PathBuf,
 +
 +    listener: UnixListener,
-+}
+ }
+-pub struct Server {dir:PathBuf,pub path:PathBuf,listener:UnixListener}
+-impl Drop for Server {fn drop(&mut self){let _=std::fs::remove_file(&self.path);let _=std::fs::remove_dir(&self.dir);}}
 +
 +impl Drop for Server {
 +    fn drop(&mut self) {
@@ -1254,7 +1893,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..8a19512d8e9bf9cc87fd81aa19cb8f17
 +                _=clients.join_next(),if !clients.is_empty()=>{},
 +            }
 +        }
-     }
++    }
 +
 +    /// All local terminals and management requests use this one UU peer. Stop
 +    /// after a short idle period; no always-running service is installed.
@@ -1301,6 +1940,12 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..8a19512d8e9bf9cc87fd81aa19cb8f17
 +    id: u32,
 +
 +    sessions: Sessions,
++}
++
++impl Drop for Active {
++    fn drop(&mut self) {
++        self.sessions.lock().unwrap().remove(&self.id);
+     }
  }
 -type Sessions=Arc<std::sync::Mutex<std::collections::HashSet<u32>>>;
 -struct Active {id:u32,sessions:Sessions}
@@ -1310,12 +1955,6 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..8a19512d8e9bf9cc87fd81aa19cb8f17
 -    let Message::Open{session,cols,rows}=first else{return Err("Expected local terminal open".into())};
 -    let id={let _guard=opening.lock().await;
 -        if session.is_some_and(|id|active.lock().unwrap().contains(&id)){return Err("Terminal session already attached locally".into())}
-+
-+impl Drop for Active {
-+    fn drop(&mut self) {
-+        self.sessions.lock().unwrap().remove(&self.id);
-+    }
-+}
 +
 +async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 +    mut socket: S,
@@ -1434,7 +2073,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..8a19512d8e9bf9cc87fd81aa19cb8f17
          let _reader=super::Abort(tokio::spawn(async move{loop{
              let message=read(&mut r).await;let failed=message.is_err();
              if tx.send(message).await.is_err() || failed{break}
-@@ -71,82 +360,689 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
+@@ -71,82 +360,789 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
              },
          }}Ok(())
      }.await;
@@ -1470,18 +2109,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..8a19512d8e9bf9cc87fd81aa19cb8f17
 +    async fn resize(&self, _: u32, c: u16, r: u16) -> Result<(), String> {
 +        write(&mut *self.0.lock().await, &Message::Resize(c, r)).await
 +    }
- }
--pub async fn client(path:&Path,session:Option<u32>)->Result<(),String>{
--    let mut socket=UnixStream::connect(path).await.map_err(|_|"Terminal list is no longer available")?;
--    let(c,r)=cli::size();write(&mut socket,&Message::Open{session,cols:c,rows:r}).await?;
--    let Message::Ready(id)=read(&mut socket).await? else{return Err("Local terminal open failed".into())};
--    let(mut r,w)=socket.into_split();let input=Input(Mutex::new(w));let(tx,rx)=mpsc::channel(256);
--    let worker=tokio::spawn(async move{loop{
--        let event=match read(&mut r).await{Ok(Message::Output(data))=>Event::Output{session:id,data},Ok(Message::Exit(code))=>Event::Exit{session:id,code},_=>break};
--        if tx.send(event).await.is_err(){break}
--    }});
--    let result=cli::terminal_loop(&input,rx,id).await;
--    worker.abort();let _=worker.await;let _=write(&mut *input.0.lock().await,&Message::Close).await;result
++}
 +
 +/// A headless broker owns one cloud connection; local clients exchange terminal
 +/// frames only. Ownership remains in the outer registry if transport polling ends.
@@ -1506,10 +2134,52 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..8a19512d8e9bf9cc87fd81aa19cb8f17
 +        result=server.run_headless(t,output,registry)=>result,
 +        _=&mut relay.0=>Err("Shared UU terminal transport ended".into()),
 +    }
- }
- 
--#[cfg(test)] mod tests {
++}
++
 +pub async fn client(path: &Path, session: Option<u32>) -> Result<(), String> {
++    client_inner(path, session, None).await.map(|_| ())
+ }
+-pub async fn client(path:&Path,session:Option<u32>)->Result<(),String>{
+-    let mut socket=UnixStream::connect(path).await.map_err(|_|"Terminal list is no longer available")?;
+-    let(c,r)=cli::size();write(&mut socket,&Message::Open{session,cols:c,rows:r}).await?;
+-    let Message::Ready(id)=read(&mut socket).await? else{return Err("Local terminal open failed".into())};
+-    let(mut r,w)=socket.into_split();let input=Input(Mutex::new(w));let(tx,rx)=mpsc::channel(256);
+-    let worker=tokio::spawn(async move{loop{
+-        let event=match read(&mut r).await{Ok(Message::Output(data))=>Event::Output{session:id,data},Ok(Message::Exit(code))=>Event::Exit{session:id,code},_=>break};
+-        if tx.send(event).await.is_err(){break}
+-    }});
+-    let result=cli::terminal_loop(&input,rx,id).await;
+-    worker.abort();let _=worker.await;let _=write(&mut *input.0.lock().await,&Message::Close).await;result
++
++/// Check output is printed only after the broker confirms owned-session cleanup.
++/// Interactive SSH uses the same socket and TTY loop as a Windows attachment.
++pub async fn ssh_client(
++    path: &Path,
++    config: &Path,
++    device: &str,
++    check: bool,
++) -> Result<(), String> {
++    let result = async {
++        let target = ssh::Target::read(config, device)?;
++        client_inner(path, None, Some(ssh::Session::new(target, check))).await
++    }
++    .await;
++    if check {
++        let report = match &result {
++            Ok(Some(report)) => report.clone(),
++            Ok(None) => serde_json::json!({"ok":false,"error":"SSH check produced no identity"}),
++            Err(error) => serde_json::json!({"ok":false,"error":error}),
++        };
++        println!("{report}");
++    }
++    result.map(|_| ())
++}
++
++async fn client_inner(
++    path: &Path,
++    session: Option<u32>,
++    ssh: Option<ssh::Session>,
++) -> Result<Option<serde_json::Value>, String> {
 +    let mut socket = UnixStream::connect(path)
 +        .await
 +        .map_err(|_| "Terminal list is no longer available")?;
@@ -1574,7 +2244,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..8a19512d8e9bf9cc87fd81aa19cb8f17
 +            }
 +        }
 +    });
-+    let result = cli::terminal_loop(&input, rx, id).await;
++    let result = cli::terminal_session(&input, rx, id, ssh).await;
 +    if !scoped {
 +        worker.abort();
 +        let _ = worker.await;
@@ -1597,11 +2267,80 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..8a19512d8e9bf9cc87fd81aa19cb8f17
 +            None => "Terminal detach was not acknowledged".into(),
 +        }),
 +    }
-+}
-+
+ }
+ 
+-#[cfg(test)] mod tests {
 +#[cfg(test)]
 +mod tests {
      use super::*;
++
++    /// A local broker simulation supplies a valid SSH identity but controls the
++    /// final cleanup ack. No cloud connection, Windows shell, or SSH is used.
++    #[tokio::test]
++    async fn ssh_check_is_successful_only_after_owned_cleanup_ack() {
++        for cleanup_ok in [true, false] {
++            let server = Server::new().unwrap();
++            let path = server.path.clone();
++            let target: ssh::Target = serde_json::from_value(serde_json::json!({
++                "uu_device_id":"aaaaaaaaaaaaaaaa", "ssh_host":"example.invalid",
++                "ssh_user":"test", "ssh_port":22,
++            }))
++            .unwrap();
++            let client = tokio::spawn(async move {
++                client_inner(&path, None, Some(ssh::Session::new(target, true))).await
++            });
++            let (mut socket, _) = server.listener.accept().await.unwrap();
++            assert!(matches!(
++                read(&mut socket).await.unwrap(),
++                Message::Open { session: None, .. }
++            ));
++            write(
++                &mut socket,
++                &Message::ReadyScoped {
++                    session: 9,
++                    owned: Some(9),
++                },
++            )
++            .await
++            .unwrap();
++            write(&mut socket, &Message::Output(b"PS C:\\> ".to_vec()))
++                .await
++                .unwrap();
++            let Message::Input(command) = read(&mut socket).await.unwrap() else {
++                panic!("missing SSH command");
++            };
++            assert!(command.starts_with(b"ssh -o BatchMode=yes"));
++            write(
++                &mut socket,
++                &Message::Output(b"\r\nlinux-host\r\ntest\r\nLinux\r\n__UU_CHECK_0__\r\n".to_vec()),
++            )
++            .await
++            .unwrap();
++            write(&mut socket, &Message::Exit(0)).await.unwrap();
++            assert!(matches!(read(&mut socket).await.unwrap(), Message::Close));
++            write(
++                &mut socket,
++                &if cleanup_ok {
++                    Message::Closed
++                } else {
++                    Message::Failure("Terminal cleanup pending: session_id=9".into())
++                },
++            )
++            .await
++            .unwrap();
++
++            let result = tokio::time::timeout(std::time::Duration::from_secs(2), client)
++                .await
++                .unwrap()
++                .unwrap();
++            if cleanup_ok {
++                assert_eq!(result.unwrap().unwrap()["ok"], true);
++            } else {
++                assert!(result.unwrap_err().contains("session_id=9"));
++            }
++        }
++    }
++
      struct Mock(mpsc::Sender<super::super::Packet>);
      #[async_trait::async_trait]
      impl super::super::Send for Mock {
@@ -1642,15 +2381,8 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..8a19512d8e9bf9cc87fd81aa19cb8f17
 +            let _relay = super::super::Abort(tokio::spawn(async move {
 +                while let Some(e) = events.recv().await {
 +                    let _ = sender.send(e);
-                 }
-             }));
--            let opening=Arc::new(Mutex::new(()));let active:Sessions=Default::default();let mut clients=Vec::new();let mut tasks=Vec::new();
--            for _ in 0..2{
--                let(mut client,server)=tokio::io::duplex(4096);
--                let(t,opening,active,events)=(t.clone(),opening.clone(),active.clone(),output.subscribe());
--                tasks.push(tokio::spawn(serve(server,t,opening,active,events)));
--                write(&mut client,&Message::Open{session:None,cols:80,rows:24}).await.unwrap();
--                let Message::Ready(id)=read(&mut client).await.unwrap()else{panic!()};clients.push((client,id));
++                }
++            }));
 +            let (closed, mut closes) = mpsc::channel(8);
 +            let _host = super::super::Abort(tokio::spawn(async move {
 +                let mut next = 40;
@@ -1670,8 +2402,15 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..8a19512d8e9bf9cc87fd81aa19cb8f17
 +                        _ => panic!("Unexpected remote request"),
 +                    };
 +                    input.send((BINARY, reply)).await.unwrap();
-+                }
-+            }));
+                 }
+             }));
+-            let opening=Arc::new(Mutex::new(()));let active:Sessions=Default::default();let mut clients=Vec::new();let mut tasks=Vec::new();
+-            for _ in 0..2{
+-                let(mut client,server)=tokio::io::duplex(4096);
+-                let(t,opening,active,events)=(t.clone(),opening.clone(),active.clone(),output.subscribe());
+-                tasks.push(tokio::spawn(serve(server,t,opening,active,events)));
+-                write(&mut client,&Message::Open{session:None,cols:80,rows:24}).await.unwrap();
+-                let Message::Ready(id)=read(&mut client).await.unwrap()else{panic!()};clients.push((client,id));
 +            let opening = Arc::new(Mutex::new(()));
 +            let active: Sessions = Default::default();
 +            let mut clients = Vec::new();
@@ -2476,7 +3215,7 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..e46c7fdc9d6aea0fd8ee198b8f76afda
 +    assert!(out.recv().await.is_none(),"the local detach key must not be sent as STDIN");
 +}
 diff --git a/src/viewer_main.rs b/src/viewer_main.rs
-index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..402f878b06613bf945fd7a1a477e217586fff787 100644
+index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..bf47b49f2c5b4ce04c807720799f8809ecb8ca46 100644
 --- a/src/viewer_main.rs
 +++ b/src/viewer_main.rs
 @@ -15,7 +15,7 @@ use viewer::clipboard;
@@ -2495,7 +3234,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..402f878b06613bf945fd7a1a477e2175
 -    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"terminal"|"terminal-local")){log::LevelFilter::Off}else{log::LevelFilter::Info};
 -    env_logger::Builder::new().filter_level(log::LevelFilter::Off).filter_module("uuremote_viewer",level).init();
 -    match run(&args).await {Ok(())=>{},Err(error)=>{eprintln!("{error}");std::process::exit(2)}}
-+    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"terminal"|"terminal-local"|"terminal-list"|"terminal-kill"|"terminal-server")){log::LevelFilter::Off}else{log::LevelFilter::Info};
++    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"terminal"|"terminal-local"|"terminal-ssh-local"|"terminal-list"|"terminal-kill"|"terminal-server")){log::LevelFilter::Off}else{log::LevelFilter::Info};
 +    let mut logger=env_logger::Builder::new();
 +    logger.filter_level(log::LevelFilter::Off).filter_module("uuremote_viewer",level);
 +    // Opt-in terminal diagnostics use an explicit module allowlist. Never enable
@@ -2533,16 +3272,23 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..402f878b06613bf945fd7a1a477e2175
 +        _=>return None,
 +    }
 +    let executable=std::env::current_exe().ok()?;
-+    let script=executable.parent()?.parent()?.join("scripts/terminal.py");
-+    let mut command=std::process::Command::new("/usr/bin/python3");
-+    command.arg(script).args(["--device",&args[1]]).args(options);
++    let launcher=executable.with_file_name("uu-headless");
++    let mut command=std::process::Command::new(launcher);
++    command.arg("terminal").args(["--device",&args[1]]).args(options);
 +    Some(command)
 +}
 +
  async fn run(args:&[String])->Result<(),String> {
      match args.first().map(String::as_str) {
          None|Some("--help"|"help")=>{println!("{HELP}");Ok(())},
-@@ -67,7 +107,7 @@ async fn run(args:&[String])->Result<(),String> {
+@@ -63,11 +103,14 @@ async fn run(args:&[String])->Result<(),String> {
+         }
+         Some("power")=>power_command(args).await,
+         Some("type")=>type_command(args).await,
++        Some("terminal-ssh-local") if args.len()==4 || args.len()==5 && args[4]=="--check"=>{
++            viewer::tools::terminal_ipc::ssh_client(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),&args[3],args.len()==5).await
++        },
+         Some("terminal-local") if args.len()==2 || args.len()==3=>{
              let session=if args.len()==3{Some(args[2].parse::<u32>().ok().filter(|n|*n!=0).ok_or("Invalid terminal session id")?)}else{None};
              viewer::tools::terminal_ipc::client(std::path::Path::new(&args[1]),session).await
          },
@@ -2551,7 +3297,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..402f878b06613bf945fd7a1a477e2175
          Some("assist") if args.len()==2=> {
              let code=viewer::assist::read_code(std::io::stdin().lock())?;
              desktop_command(&["connect".into(),args[1].clone(),"false".into(),"-".into(),"echo".into(),"legacy".into()],Some(code)).await.map_err(|e|crate::tr!("协助连接失败：{e}","Assistance connection failed: {e}"))
-@@ -218,7 +258,7 @@ mod cli_tests {
+@@ -218,7 +261,7 @@ mod cli_tests {
      use super::*;
      #[tokio::test]
      async fn invalid_commands_never_fall_through_to_login_or_host_service() {
@@ -2560,7 +3306,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..402f878b06613bf945fd7a1a477e2175
              assert!(run(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).await.is_err());
          }
      }
-@@ -257,8 +297,24 @@ mod cli_tests {
+@@ -257,8 +300,24 @@ mod cli_tests {
  }
  
  async fn tool_command(args:&[String])->Result<(),String>{
@@ -2586,7 +3332,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..402f878b06613bf945fd7a1a477e2175
      #[cfg(not(uu_gtk))] if args[0].ends_with("-ui"){return Err("Tool windows require the GTK build".into())}
      let ports=if args[0]=="portmap"{Some((args[2].parse::<u16>().map_err(|_|"Invalid local port")?,args[4].parse::<u16>().map_err(|_|"Invalid target port")?))}else{None};
      if ports.is_some_and(|(_,port)|port==0) || (args[0]=="portmap" && args[3].trim().is_empty()){return Err("Invalid forwarding target".into())}
-@@ -270,23 +326,87 @@ async fn tool_command(args:&[String])->Result<(),String>{
+@@ -270,23 +329,87 @@ async fn tool_command(args:&[String])->Result<(),String>{
      // Match the existing UI connection framing (9bb42d5); the host tolerates this prefix.
      let options=Options{timeout:Duration::from_secs(12),legacy_prefix:true,ready_policy:ReadyPolicy::EchoOnly,clipboard:clipboard::Bridge::new(false)};
      let mut session=Session::open(&room,&shape,&creds.device_id,&creds.client_id,options,Default::default()).await?;

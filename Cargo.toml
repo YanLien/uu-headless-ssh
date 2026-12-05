@@ -1,0 +1,17 @@
+[package]
+name = "uu-headless"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Native macOS launcher for a shared UU terminal and SSH through Windows"
+
+[workspace]
+exclude = [".build/upstream"]
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+strip = "debuginfo"

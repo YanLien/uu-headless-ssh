@@ -67,7 +67,9 @@ def apply_compatibility(source, patch, record, previous):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--release", action="store_true", help="Use Cargo's release profile.")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--release", action="store_true", help="Use optimized binaries (the default).")
+    profiles.add_argument("--debug", action="store_true", help="Use a faster, unoptimized development build.")
     args = parser.parse_args()
     if sys.platform != "darwin":
         raise RuntimeError("This launcher currently supports macOS only")
@@ -78,7 +80,7 @@ def main():
     cache.mkdir(exist_ok=True)
     with (cache / "build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        build(args.release)
+        build(not args.debug)
 
 
 def build(release):
@@ -106,10 +108,26 @@ def build(release):
     profile = "release" if release else "debug"
     destination = ROOT / "bin"
     destination.mkdir(exist_ok=True)
-    temporary = destination / "uuremote-viewer.new"
-    shutil.copy2(source / "target" / profile / "uuremote-viewer", temporary)
-    temporary.replace(destination / "uuremote-viewer")
-    print("Built:", destination / "uuremote-viewer")
+    # Compile the login bridge once instead of interpreting Swift on each new
+    # broker. It still reads credentials only in memory and immediately execs.
+    login = destination / "uu-headless-login.new"
+    run("swiftc", "-O", str(ROOT / "scripts/credentials.swift"), "-o", str(login))
+    native = ["cargo", "build", "--locked", "--manifest-path", str(ROOT / "Cargo.toml"),
+              "--target-dir", str(ROOT / ".build/native")]
+    if release:
+        native.append("--release")
+    run(*native, cwd=ROOT)
+
+    # Prepare all artifacts before replacing anything. Running brokers retain
+    # their executable inode and config.json is never rewritten by a build.
+    for name, artifact in [
+        ("uuremote-viewer", source / "target" / profile / "uuremote-viewer"),
+        ("uu-headless", ROOT / ".build/native" / profile / "uu-headless"),
+    ]:
+        shutil.copy2(artifact, destination / (name + ".new"))
+    for name in ["uu-headless-login", "uuremote-viewer", "uu-headless"]:
+        (destination / (name + ".new")).replace(destination / name)
+        print("Built:", destination / name)
 
 
 if __name__ == "__main__":

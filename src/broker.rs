@@ -1,0 +1,548 @@
+//! One inherited flock per device prevents parallel launchers from evicting the
+//! existing UU signal connection. No PID guessing, global kills, or login files.
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+            net::UnixStream,
+            process::CommandExt,
+        },
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+const MAX_FRAME: usize = 4 * 1024 * 1024 + 1024;
+
+fn receive(connection: &mut impl Read) -> Result<Value, String> {
+    let mut size = [0; 4];
+    connection
+        .read_exact(&mut size)
+        .map_err(|_| "共享连接已结束 / Shared UU connection ended")?;
+    let length = u32::from_be_bytes(size) as usize;
+    if length > MAX_FRAME {
+        return Err("本地响应过大 / Local response exceeds frame limit".into());
+    }
+    let mut bytes = vec![0; length];
+    connection
+        .read_exact(&mut bytes)
+        .map_err(|_| "本地响应不完整 / Truncated local response")?;
+    serde_json::from_slice(&bytes).map_err(|_| "本地响应格式无效 / Invalid local response".into())
+}
+
+pub(crate) fn request(path: &Path, message: &Value, timeout: Duration) -> Result<Value, String> {
+    let mut socket = UnixStream::connect(path)
+        .map_err(|_| "无法连接共享后台 / Cannot reach shared UU connection")?;
+    socket
+        .set_read_timeout(Some(timeout))
+        .map_err(|_| "Cannot set IPC timeout")?;
+    socket
+        .set_write_timeout(Some(timeout))
+        .map_err(|_| "Cannot set IPC timeout")?;
+    let bytes = serde_json::to_vec(message).map_err(|_| "Invalid IPC request")?;
+    if bytes.len() > MAX_FRAME {
+        return Err("IPC request exceeds frame limit".into());
+    }
+    socket
+        .write_all(&(bytes.len() as u32).to_be_bytes())
+        .and_then(|_| socket.write_all(&bytes))
+        .map_err(|_| "本地请求发送失败 / Cannot send local request")?;
+    let reply = receive(&mut socket)?;
+    if let Some(error) = reply.get("Failure").and_then(Value::as_str) {
+        return Err(error.to_owned());
+    }
+    Ok(reply)
+}
+
+fn available(path: &Path) -> Result<bool, String> {
+    match request(path, &json!("Ping"), Duration::from_millis(300)) {
+        Ok(reply) if reply == json!({"Pong": 1}) => Ok(true),
+        Ok(_) => Err("后台版本不兼容，请关闭本地终端并等待 10 秒 / Incompatible broker; close local clients and wait 10 seconds".into()),
+        Err(_) => Ok(false),
+    }
+}
+
+fn private_directory(path: &Path) -> Result<(), String> {
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err("无法创建后台目录 / Cannot create shared terminal directory".into()),
+    }
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|_| "Cannot inspect shared terminal directory")?;
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("后台目录权限不安全 / Shared terminal directory is not private".into());
+    }
+    Ok(())
+}
+
+fn runtime_paths(device: &str) -> Result<(PathBuf, PathBuf), String> {
+    let directory = PathBuf::from(format!("/private/tmp/uu-headless-{}", unsafe {
+        libc::geteuid()
+    }));
+    private_directory(&directory)?;
+    let hash = format!("{:x}", Sha256::digest(device.as_bytes()));
+    // Keep the existing socket namespace so migration reuses a running broker.
+    Ok((
+        directory.join(format!("{}.sock", &hash[..20])),
+        directory.join(format!("{}.lock", &hash[..20])),
+    ))
+}
+
+/// Closing this File releases only our reference. Explicit LOCK_UN would also
+/// unlock the child's shared open-file description and allow a second broker.
+fn private_lock(path: &Path) -> Result<File, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| "Cannot open shared terminal lock")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "Cannot inspect shared terminal lock")?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err("后台锁权限不安全 / Shared terminal lock is not private".into());
+    }
+    Ok(file)
+}
+
+fn official_connection_active() -> Result<bool, String> {
+    // This official CLI only queries state; it does not open a desktop session.
+    let mut child = Command::new("/Applications/UURemote.app/Contents/Helpers/uuyc-cli")
+        .args(["device", "status", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "无法确认官方 UU 状态 / Cannot confirm official UU connection state")?;
+    let mut stdout = child.stdout.take().ok_or("Cannot read official UU state")?;
+    nonblocking(&stdout)?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut bytes = Vec::new();
+    loop {
+        drain(&mut stdout, &mut bytes);
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|_| "Cannot query official UU state")?
+        {
+            drain(&mut stdout, &mut bytes);
+            let response: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| "Cannot confirm official UU connection state")?;
+            if status.success() && response["success"] == true {
+                if let Some(active) = response["data"]["hasActiveConnections"].as_bool() {
+                    return Ok(active);
+                }
+            }
+            return Err(
+                "无法确认官方 UU 状态 / Cannot confirm official UU connection state".into(),
+            );
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("官方 UU 状态查询超时 / Official UU state query timed out".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn nonblocking(file: &impl AsRawFd) -> Result<(), String> {
+    let fd = file.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err("Cannot read background process state".into());
+    }
+    Ok(())
+}
+
+/// Drain pipes even after the retained diagnostic limit, preventing child-side
+/// backpressure. Only bounded, already-redacted startup errors reach the caller.
+fn drain(reader: &mut impl Read, retained: &mut Vec<u8>) {
+    let mut buffer = [0; 4096];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => retained.extend_from_slice(&buffer[..n.min(32768 - retained.len())]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Start a detached, compiled login helper and explicitly inherit only the lock
+/// needed by the backend. All credentials stay in that child's environment.
+fn spawn(root: &Path, device: &str, socket: &Path, lock: &File) -> Result<Child, String> {
+    if official_connection_active()? {
+        return Err("官方 UU 正在远控，未启动独立连接 / Official UU has an active remote connection; a separate connection was not started".into());
+    }
+    let helper = root.join("bin/uu-headless-login");
+    if !helper.is_file() {
+        return Err("请重新构建登录辅助程序 / Rebuild first: python3 scripts/build.py".into());
+    }
+    let fd = lock.as_raw_fd();
+    let mut command = Command::new(helper);
+    command
+        .arg(root.join("bin/uuremote-viewer"))
+        .args(["terminal-server", device])
+        .arg(socket)
+        .env("UU_TERMINAL_LOCK_FD", fd.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 || libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
+        .spawn()
+        .map_err(|_| "无法启动共享后台 / Cannot start shared UU connection".into())
+}
+
+pub(crate) fn ensure(root: &Path, device: &str) -> Result<PathBuf, String> {
+    let (socket, lock) = runtime_paths(device)?;
+    ensure_with(&socket, &lock, Duration::from_secs(65), |file| {
+        spawn(root, device, &socket, file)
+    })?;
+    Ok(socket)
+}
+
+fn ensure_with(
+    socket: &Path,
+    lock: &Path,
+    timeout: Duration,
+    spawn: impl FnOnce(&File) -> Result<Child, String>,
+) -> Result<(), String> {
+    if available(socket)? {
+        return Ok(());
+    }
+    let deadline = Instant::now() + timeout;
+    let lock = private_lock(lock)?;
+    loop {
+        if available(socket)? {
+            return Ok(());
+        }
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        if !matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        ) {
+            return Err("无法锁定共享后台 / Cannot lock shared UU connection".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("等待共享后台超时 / Timed out waiting for shared UU connection".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if available(socket)? {
+        return Ok(());
+    }
+    let mut child = spawn(&lock)?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or("Cannot read shared connection startup state")?;
+    nonblocking(&stderr)?;
+    let mut errors = Vec::new();
+    loop {
+        drain(&mut stderr, &mut errors);
+        if available(socket)? {
+            return Ok(());
+        }
+        if child
+            .try_wait()
+            .map_err(|_| "Cannot inspect shared connection startup")?
+            .is_some()
+        {
+            drain(&mut stderr, &mut errors);
+            return Err(String::from_utf8_lossy(&errors)
+                .lines()
+                .last()
+                .unwrap_or("共享后台启动失败 / Shared UU connection startup failed")
+                .to_owned());
+        }
+        if Instant::now() >= deadline {
+            // Only this launcher's child is stopped; never target other clients.
+            unsafe {
+                libc::kill(child.id() as i32, libc::SIGTERM);
+            }
+            let grace = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < grace && child.try_wait().ok().flatten().is_none() {
+                drain(&mut stderr, &mut errors);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("启动共享后台超时 / Timed out starting shared UU connection".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    /// This test process can act as a Ping-only fake broker. It inherits the
+    /// real flock and deliberately delays bind to expose competing launchers.
+    #[test]
+    #[ignore = "subprocess fixture; exercised by the startup tests"]
+    fn broker_child() {
+        let Ok(mode) = std::env::var("UU_HEADLESS_TEST_CHILD") else {
+            return;
+        };
+        if mode == "failure" {
+            eprintln!("synthetic startup failure");
+            std::process::exit(3);
+        }
+        let fd: i32 = std::env::var("UU_TERMINAL_LOCK_FD")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0);
+        let path = PathBuf::from(std::env::var_os("UU_HEADLESS_TEST_SOCKET").unwrap());
+        std::thread::sleep(Duration::from_millis(150));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        for connection in listener.incoming() {
+            let mut connection = connection.unwrap();
+            let message = receive(&mut connection).unwrap();
+            let bytes = serde_json::to_vec(&json!({"Pong":1})).unwrap();
+            connection
+                .write_all(&(bytes.len() as u32).to_be_bytes())
+                .unwrap();
+            connection.write_all(&bytes).unwrap();
+            if message == "Stop" {
+                break;
+            }
+            assert_eq!(message, "Ping");
+        }
+        // Leave the socket behind to reproduce a crashed backend's stale path.
+    }
+
+    /// Own only children spawned by this fixture; never signal a PID after it
+    /// has been reaped, even if an earlier test assertion failed.
+    #[derive(Default)]
+    struct Children(Mutex<Vec<u32>>);
+
+    impl Children {
+        fn spawn(&self, file: &File, path: &Path, failure: bool) -> Result<Child, String> {
+            let fd = file.as_raw_fd();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "broker::tests::broker_child",
+                    "--nocapture",
+                ])
+                .env(
+                    "UU_HEADLESS_TEST_CHILD",
+                    if failure { "failure" } else { "serve" },
+                )
+                .env("UU_HEADLESS_TEST_SOCKET", path)
+                .env("UU_TERMINAL_LOCK_FD", fd.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = command
+                .spawn()
+                .map_err(|_| "Cannot start synthetic broker")?;
+            self.0.lock().unwrap().push(child.id());
+            Ok(child)
+        }
+
+        fn stop(&self, socket: &Path) {
+            let pid = self.0.lock().unwrap().remove(0);
+            request(socket, &json!("Stop"), Duration::from_secs(1)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) } == 0 {
+                assert!(Instant::now() < deadline, "synthetic broker failed to stop");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for Children {
+        fn drop(&mut self) {
+            for pid in self.0.get_mut().unwrap().drain(..) {
+                unsafe {
+                    if libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) == 0 {
+                        libc::kill(pid as i32, libc::SIGKILL);
+                        libc::waitpid(pid as i32, std::ptr::null_mut(), 0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// An isolated user-owned directory. Tests use real local sockets and child
+    /// processes, replacing the UU backend with the Ping-only fixture above.
+    struct Directory(PathBuf);
+
+    impl Directory {
+        fn new() -> Self {
+            let path = PathBuf::from(format!(
+                "/private/tmp/uu-native-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            private_directory(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A public directory or symlink must be rejected without chmod or removal.
+    #[test]
+    fn reject_unsafe_directory_and_lock_paths() {
+        let directory = Directory::new();
+        let public = directory.0.join("public");
+        std::fs::create_dir(&public).unwrap();
+        std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = directory.0.join("link");
+        symlink(&directory.0, &link).unwrap();
+        assert!(private_directory(&public).is_err());
+        assert!(private_directory(&link).is_err());
+        assert_eq!(std::fs::metadata(&public).unwrap().mode() & 0o777, 0o755);
+
+        let file = directory.0.join("lock");
+        File::create(&file).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(private_lock(&file).is_err());
+        assert!(private_lock(&link).is_err());
+    }
+
+    /// Reject truncated or oversized frames before accepting any JSON response.
+    #[test]
+    fn bounded_ipc_does_not_accept_partial_frames() {
+        let cases = [
+            ((MAX_FRAME + 1) as u32).to_be_bytes().to_vec(),
+            [10_u32.to_be_bytes().as_slice(), b"{}"].concat(),
+        ];
+        for bytes in cases {
+            assert!(receive(&mut bytes.as_slice()).is_err());
+        }
+    }
+
+    /// Two launchers race against real child processes and Unix sockets. Only
+    /// one child starts, retains the lock, and a later launch recovers its socket.
+    #[test]
+    fn concurrent_launchers_share_one_child_and_recover_stale_socket() {
+        let directory = Directory::new();
+        let socket = directory.0.join("terminal.sock");
+        let lock = directory.0.join("terminal.lock");
+        let children = Arc::new(Children::default());
+        let started = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            let mut tasks = Vec::new();
+            for _ in 0..2 {
+                tasks.push(scope.spawn(|| {
+                    ensure_with(&socket, &lock, Duration::from_secs(5), |file| {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        children.spawn(file, &socket, false)
+                    })
+                }));
+            }
+            for task in tasks {
+                task.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        let descriptor = private_lock(&lock).unwrap();
+        assert_ne!(
+            unsafe { libc::flock(descriptor.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        children.stop(&socket);
+        assert!(socket.exists());
+        ensure_with(&socket, &lock, Duration::from_secs(5), |file| {
+            children.spawn(file, &socket, false)
+        })
+        .unwrap();
+        children.stop(&socket);
+    }
+
+    /// A child that fails before binding reports its bounded diagnostic and
+    /// releases its inherited lock so another launcher can recover.
+    #[test]
+    fn failed_startup_reports_error_and_releases_lock() {
+        let directory = Directory::new();
+        let socket = directory.0.join("terminal.sock");
+        let lock = directory.0.join("terminal.lock");
+        let children = Children::default();
+        let error = ensure_with(&socket, &lock, Duration::from_secs(3), |file| {
+            children.spawn(file, &socket, true)
+        })
+        .unwrap_err();
+        assert!(error.contains("synthetic startup failure"));
+        let descriptor = private_lock(&lock).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(descriptor.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+    }
+
+    /// A startup timeout stops and reaps only this invocation's child, releasing
+    /// its inherited lock instead of leaving an unreachable background process.
+    #[test]
+    fn startup_timeout_stops_its_child_and_releases_lock() {
+        let directory = Directory::new();
+        let socket = directory.0.join("terminal.sock");
+        let lock = directory.0.join("terminal.lock");
+        let children = Children::default();
+        let error = ensure_with(&socket, &lock, Duration::from_millis(40), |file| {
+            children.spawn(file, &socket, false)
+        })
+        .unwrap_err();
+        assert!(error.contains("Timed out starting"));
+        let descriptor = private_lock(&lock).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(descriptor.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+    }
+}

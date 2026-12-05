@@ -1,6 +1,6 @@
 # uu-headless-ssh
 
-让 Codex 或其他命令行工具通过 **UU → Windows → SSH → Linux** 操作远端设备，全程使用文本协议和本地 PTY。
+让 Codex 或其他命令行工具通过 **UU → Windows → SSH → Linux** 操作远端设备，全程使用文本协议，终端转发直接运行在 Rust 中。
 
 Headless SSH access through a UU Remote Windows terminal, with a macOS controller.
 
@@ -18,7 +18,7 @@ SSH 实际由 Windows 设备发起。Windows 无需安装 SSH 服务端；Linux 
 ## 运行条件
 
 - macOS，已安装并登录网易 UU 远程。
-- Python 3.9+、Swift / Xcode Command Line Tools、Rust / Cargo、Git。
+- 构建需要 Python 3.9+、Swift / Xcode Command Line Tools、Rust / Cargo、Git。构建后原生命令不需要 Python 或 Swift 解释器。
 - UU 中的 Windows 设备在线，并能打开自己的 PowerShell 文本终端。
 - Windows 已安装 OpenSSH 客户端，能访问 Linux 的 SSH 地址。
 - Windows 已配置 Linux 的 SSH 认证与可信主机密钥。
@@ -54,7 +54,7 @@ cp config.example.json config.json
 验证整条链路：
 
 ```sh
-python3 connect.py --check
+./bin/uu-headless ssh --check
 ```
 
 检查会在 Windows 上运行 SSH，再在 Linux 执行 `hostname`、`id -un`、`uname -s`。
@@ -63,7 +63,7 @@ python3 connect.py --check
 进入 Linux 的交互式终端：
 
 ```sh
-python3 connect.py
+./bin/uu-headless ssh
 ```
 
 Codex 使用带 PTY 的命令工具启动交互模式，然后通过该工具的 stdin 发送 Linux 命令即可。
@@ -72,12 +72,14 @@ Codex 使用带 PTY 的命令工具启动交互模式，然后通过该工具的
 连接中断时通过仍可用的通道尝试清理；共享连接失效后不会自动反复加入房间，以免挤掉官方客户端新建立的连接。
 设备离线或网络不可达时无法保证立即删除，程序会报告未完成的清理和已确认的会话 ID。
 Linux 的 zsh 可能把整段输入当作粘贴；命令停留在输入行时，再单独发送一次回车。
-桥接入口会跟随本地终端的窗口尺寸，调整 Ghostty 大小时会更新远端终端。
+Rust 终端会跟随本地窗口尺寸，调整 Ghostty 大小时会更新远端终端。Windows 交互终端需要本地 TTY；SSH 入口也支持管道输入，`--check` 可以直接收集 JSON。
+
+`./bin/uu-headless` 默认进入 Linux。原来的 `python3 connect.py` 和 `python3 scripts/terminal.py` 仍可使用，它们只负责 `exec` 原生命令，不再转发输入输出。
 
 在项目目录中执行，直接从 Ghostty 等本地终端进入 Windows PowerShell：
 
 ```sh
-python3 scripts/terminal.py
+./bin/uu-headless terminal
 ```
 
 此入口停留在 Windows。输入 `exit` 正常结束远端 PowerShell；`Ctrl+]` 只作为本地断开键，不发送给远端 shell。
@@ -85,17 +87,17 @@ python3 scripts/terminal.py
 查看现有会话，不创建 PowerShell：
 
 ```sh
-python3 scripts/terminal.py --list
+./bin/uu-headless list
 ```
 
 用输出中的 `session_id` 接入已有会话：
 
 ```sh
-python3 scripts/terminal.py --session SESSION_ID
+./bin/uu-headless terminal --session SESSION_ID
 ```
 
 接入已有会话后，断开时只分离连接，保留会话。需要保留正在运行的程序时，关闭本地窗口或用 `Ctrl+]` 断开；输入 `exit` 会由远端 shell 自身结束程序。
-结束选中的会话及其中的程序：`python3 scripts/terminal.py --kill SESSION_ID...`。
+结束选中的会话及其中的程序：`./bin/uu-headless kill SESSION_ID...`。
 自动清理只删除能确认由本次调用新建的会话，不会清空其他会话。首次清单无法唯一识别新会话，或读取被中断时，会报错并保留归属不明的会话；不会用后续清单重新猜测归属。
 如果另一端接入了本次任务新建的会话，结束创建它的任务仍会结束该会话。
 
@@ -119,10 +121,10 @@ python3 scripts/terminal.py --session SESSION_ID
 
 ## 实现
 
-1. Python 启动器复用当前设备的后台连接；首次启动时，Swift 在内存中恢复已有 UU 登录上下文。
+1. Rust 启动器复用当前设备的后台连接；首次启动时，预编译的 Swift 辅助程序在内存中恢复已有 UU 登录上下文并 `exec` Rust 后台。
 2. 后台纯文本客户端通过 UU API、信令与 WebRTC 数据通道，连接 Windows 的远程终端协议。
 3. 各本地终端通过用户专有 Unix socket 接入后台，按独立会话编号转发输入输出。
-4. Linux 入口另创建本地 PTY，检测 PowerShell 提示符，再自动输入由 Windows 发起的 SSH 命令。
+4. Linux 入口直接使用 Rust 终端循环，流式检测 PowerShell 提示符，再发送由 Windows 发起的 SSH 命令。交互连接发出 SSH 命令后停止解析输出，不再维护第二层 PTY 或重复扫描历史缓冲区。
 
 凭据仅通过子进程环境传递，不生成第二份令牌文件。启动器不会修改官方 UU 登录配置。
 仅在本人账号或明确获授权的设备上使用此工具。
@@ -131,37 +133,48 @@ python3 scripts/terminal.py --session SESSION_ID
 
 | 文件 | 作用 |
 | --- | --- |
-| `connect.py` | PTY 转发、自动 SSH、链路检查 |
-| `scripts/terminal.py` | 多终端入口、后台启动锁、会话管理 |
-| `scripts/credentials.swift` | 复用本机当前用户的 UU 登录 |
+| `Cargo.toml`、`src/` | 原生 Rust 命令、共享后台启动锁、会话管理 |
+| `connect.py`、`scripts/terminal.py` | 旧命令的兼容入口，只执行原生程序 |
+| `scripts/credentials.swift` | 编译为原生登录辅助程序，复用本机当前用户的 UU 登录 |
 | `scripts/build.py` | 拉取固定上游提交、应用补丁、编译客户端 |
 | `UPSTREAM.txt` | 上游来源与固定提交 |
-| `macos-headless.patch` | macOS 兼容、共享连接与会话清理补丁 |
+| `macos-headless.patch` | Rust 终端、自动 SSH、macOS 兼容、共享连接与会话清理补丁 |
 | `config.example.json` | 可提交的配置模板 |
 
 协议客户端来自 [VallierDev/uu-remote-linux](https://github.com/VallierDev/uu-remote-linux)，按固定提交构建。
 补丁处理 macOS 登录中允许为空的 `system_id`、`/dev/tty` 输入兼容、CONTROL 保活、取消读取/写入时保留信令、完整处理握手消息，以及共享连接和任务会话的自动清理。
 信令按官方 `RefreshSignalTokenLoop` 的节奏请求 `refresh_reconnect_key`：首次及失败重试间隔 30 秒，成功后间隔 300 秒。返回凭据不写入磁盘或日志。
-Swift 启动器通过 `execv` 保持前台终端进程组，避免交互客户端被系统挂起。
+Swift 辅助程序仅在新后台启动时运行，凭据准备完毕后通过 `execv` 替换为后台。终端客户端不经过登录辅助程序或 Python 转发。
 
 `config.json`、编译产物、构建目录和日志均由 `.gitignore` 排除。
 仓库不分发网易二进制文件；`bin/uuremote-viewer` 在本地从开源源码构建。
 更新后运行 `python3 scripts/build.py`。构建器可以将已知旧补丁升级到新版本，并保留不冲突的本地修改；遇到未知或冲突修改时停止并保留构建目录。
 
-可选优化构建：
+构建默认使用 [Cargo 的 release 优化](https://doc.rust-lang.org/cargo/reference/profiles.html#release)，同时生成 `bin/uu-headless`、`bin/uuremote-viewer` 和 `bin/uu-headless-login`。优化针对本地启动和处理开销，网络延迟仍取决于 UU 与 SSH 链路。开发时可使用较快的调试构建：
 
 ```sh
-python3 scripts/build.py --release
+python3 scripts/build.py --debug
 ```
+
+旧的 `--release` 参数仍然支持。
+
+2026-12-05 在本机测量本地 `--help` 启动：旧 Python Windows 入口中位数约 33 毫秒、SSH 入口约 28 毫秒，新 Rust release 入口约 2.4 毫秒（旧入口各运行 20 次，新入口 30 次）。测量不包含 UU 握手或 SSH 建连，不能据此推断网络时延的改善。
 
 ## 验证与限制
 
-已在 macOS + UU 4.46.0 → Windows / OpenSSH 9.5 → Ubuntu 24.04 的真实链路验证 SSH 和交互式终端。
+迁移前版本已在 macOS + UU 4.46.0 → Windows / OpenSSH 9.5 → Ubuntu 24.04 的真实链路验证 SSH 和交互式终端。
 2026-11-14 实机验证了两路独立终端的变量与输出隔离、管理查询不中断、关闭一路后另一路继续响应、`Ctrl+]` 与 SIGTERM 退出清理，以及两路经 Windows 发起的 SSH 检查。测试结束后原有会话均保留，测试会话无残留。
-新增本地回归覆盖共享启动锁、已有会话分离、异常取消后保留清理责任、旧主机会话编号保护、目录权限、空闲退出、握手处理不中断，以及 PTY 存活和窗口尺寸同步。
+2026-12-05 Rust 迁移通过 228 项本地测试（212 项 viewer、7 项原生启动器、9 项 Python 构建及本地终端集成测试）。覆盖流式提示符识别、SSH 检查的清理确认、并发启动锁、失败和超时恢复、真实本地 PTY 的尺寸同步、`Ctrl+]`、SIGTERM 与 TTY 初始化失败后的清理。
+当时官方 UU 正有远控连接，原生入口正确拒绝启动另一条连接；本次没有新建真实 UU / SSH 会话，未把历史实机结果当作迁移后的实机验证。
 本地模拟验证不代表长时间实机连接已通过；信令房间仍可能由服务端主动关闭。
 
-上游回归测试命令（在 `.build/upstream` 中运行）：
+完整 viewer 回归在 macOS 使用短临时目录，避免上游桌面模块的 Unix socket 路径超过系统长度限制（在 `.build/upstream` 中运行）：
+
+```sh
+TMPDIR=/private/tmp cargo test --locked --features native-viewer --bin uuremote-viewer -- --test-threads=1
+```
+
+按模块运行：
 
 ```sh
 cargo test --locked --features native-viewer --bin uuremote-viewer auth::
@@ -170,7 +183,8 @@ cargo test --locked --features native-viewer --bin uuremote-viewer viewer::tests
 cargo test --locked --features native-viewer --bin uuremote-viewer viewer::signal::tests:: -- --test-threads=1
 ```
 
-本仓库的本地进程退出测试：`python3 -m unittest discover -s tests -v`。
+原生启动器测试：`cargo test --locked --target-dir .build/native`。
+构建升级与兼容入口测试：`python3 -m unittest discover -s tests -v`。
 
 这是第三方协议兼容实现，与网易无关联。当前凭据读取针对已验证的 macOS UU 版本；UU 更新后需要重新验证。
 `--check` 输出简短身份信息，交互模式传递终端控制序列；本工具没有实现任意长输出的结构化远程执行接口。

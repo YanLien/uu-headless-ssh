@@ -2,6 +2,7 @@ config.json
 .env
 .env.*
 .build/
+/target/
 bin/
 __pycache__/
 *.py[cod]

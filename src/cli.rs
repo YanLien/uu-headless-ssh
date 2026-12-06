@@ -13,7 +13,8 @@ pub const HELP: &str = "uu — 通过 UU 连接远端终端 / Remote terminals o
   uu login                            本机首次登录 / Sign in on this controller\n\
   uu devices [--json]                 查看 UU 设备 / Discover UU devices\n\
   uu targets [--json]                 查看命名目标 / Show configured destinations\n\
-  uu connect [TARGET]                 连接并新建终端会话 / Connect and create a terminal session\n\
+  uu connect [TARGET]                 新建并接入临时会话 / Open a temporary terminal session\n\
+  uu new [TARGET] [--json]            新建并保留终端会话 / Create a persistent terminal session\n\
   uu sessions [TARGET]                查看终端会话 / List terminal sessions\n\
   uu attach TARGET SESSION            接回终端会话 / Attach to a terminal session\n\
   uu close TARGET SESSION...          关闭终端会话 / Close terminal sessions\n\
@@ -32,6 +33,8 @@ Ctrl+] 退出当前终端客户端，按会话归属清理 / Leave the terminal 
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Connect,
+
+    New,
 
     Sessions,
 
@@ -206,6 +209,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         ["disconnect", target] => (Action::Disconnect, Some((*target).into())),
         ["devices"] => (Action::Devices, None),
         ["targets"] => (Action::Targets, None),
+        ["new"] => (Action::New, None),
+        ["new", target] => (Action::New, Some((*target).to_owned())),
         ["connect"] => (Action::Connect, None),
         ["connect", target] => (Action::Connect, Some((*target).to_owned())),
         ["sessions"] | ["list"] | ["terminal", "--list"] => (Action::Sessions, None),
@@ -249,6 +254,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 action,
                 Action::Devices
                     | Action::Targets
+                    | Action::New
                     | Action::Sessions
                     | Action::Cleanup(_)
                     | Action::Status
@@ -494,6 +500,20 @@ mod tests {
             vec!["cleanup", "pc", "--list", "extra"],
         ] {
             assert!(parse(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_err());
+        }
+    }
+
+    /// Persistent creation selects a target without requiring a local TTY.
+    #[test]
+    fn persistent_session_creation_accepts_default_or_named_target() {
+        for args in [vec!["new"], vec!["new", "pc", "--json"]] {
+            let options =
+                parse(&args.iter().map(|word| word.to_string()).collect::<Vec<_>>()).unwrap();
+            assert_eq!(options.action, Action::New);
+            assert_eq!(options.json, args.contains(&"--json"));
+        }
+        for args in [vec!["new", "pc", "extra"], vec!["new", "--json", "--json"]] {
+            assert!(parse(&args.iter().map(|word| word.to_string()).collect::<Vec<_>>()).is_err());
         }
     }
 

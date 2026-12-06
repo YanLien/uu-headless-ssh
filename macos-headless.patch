@@ -3192,10 +3192,10 @@ index 997046445afab2ff76fb5a8e62f9fd8a9fa5f8c2..1174559d84ada2036ce901a2fe8be18f
                      if let Some(mut d)=open.remove(&index){
 diff --git a/src/viewer/tools/lifecycle.rs b/src/viewer/tools/lifecycle.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..59d2b61c8416b3f0a34582260a1268e439b09aea
+index 0000000000000000000000000000000000000000..d4308490f01a1dcb2f160778b217b36c773537a4
 --- /dev/null
 +++ b/src/viewer/tools/lifecycle.rs
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,366 @@
 +//! A terminal created for one command belongs to that command. Keep cleanup
 +//! outside its cancellable I/O future so signaling errors cannot skip deletion.
 +use super::{
@@ -3232,10 +3232,10 @@ index 0000000000000000000000000000000000000000..59d2b61c8416b3f0a34582260a1268e4
 +    /// Session ids observed before OPEN; they can never become owned here.
 +    before: HashSet<u32>,
 +
-+    /// Explicit attachment, or an OPEN reply that reused a preexisting id.
++    /// Only an explicit attachment may preserve an existing session.
 +    existing: bool,
 +
-+    /// Wire id can be zero on Windows, even though LIST exposes a stable id.
++    /// Transport route; zero and positive tags are separate from LIST ids.
 +    wire: Option<u32>,
 +
 +    /// Stable LIST id confirmed to have been created by this invocation.
@@ -3274,13 +3274,6 @@ index 0000000000000000000000000000000000000000..59d2b61c8416b3f0a34582260a1268e4
 +    pub fn opened(&self, id: u32) {
 +        if let Some(tracked) = self.state.lock().unwrap().as_mut() {
 +            tracked.wire = Some(id);
-+            if !tracked.existing && id != 0 {
-+                if tracked.before.contains(&id) {
-+                    tracked.existing = true;
-+                } else {
-+                    tracked.owned = Some(id);
-+                }
-+            }
 +        }
 +    }
 +
@@ -3304,8 +3297,8 @@ index 0000000000000000000000000000000000000000..59d2b61c8416b3f0a34582260a1268e4
 +        Ok(())
 +    }
 +
-+    /// Preserve the acknowledged id before another await. A reused existing id
-+    /// ceases to be our durable cleanup responsibility and is only detached.
++    /// Preserve OPEN acknowledgement before another await. Only an explicit
++    /// attachment ceases to be our durable cleanup responsibility.
 +    pub fn persist_open(&self) -> Result<(), String> {
 +        let snapshot = self
 +            .state
@@ -3349,6 +3342,7 @@ index 0000000000000000000000000000000000000000..59d2b61c8416b3f0a34582260a1268e4
 +    /// Capture only creation metadata before accepting input. Missing metadata
 +    /// permits current-process cleanup but prevents automatic crash recovery.
 +    pub async fn remember_identity(&self) -> Result<(), String> {
++        self.identify().await?;
 +        if !self
 +            .durable
 +            .lock()
@@ -3370,7 +3364,7 @@ index 0000000000000000000000000000000000000000..59d2b61c8416b3f0a34582260a1268e4
 +        Ok(())
 +    }
 +
-+    /// Windows OPEN may acknowledge only success, with wire id zero. Compare
++    /// Windows OPEN acknowledges a transport tag, not a stable LIST id. Compare
 +    /// inventories immediately, before accepting user input; ambiguity is an
 +    /// error rather than permission to terminate someone else's session.
 +    pub async fn identify(&self) -> Result<(), String> {
@@ -3401,6 +3395,29 @@ index 0000000000000000000000000000000000000000..59d2b61c8416b3f0a34582260a1268e4
 +        }
 +        self.persist_inventory(&rows)?;
 +        Ok(())
++    }
++
++    /// Transfer an explicitly created session to the user after detaching its
++    /// stream. Forget the automatic cleanup record only after LIST confirms the
++    /// session still exists; failure leaves ownership available to finish().
++    pub async fn preserve(&self) -> Result<u32, String> {
++        let _guard = self.finishing.lock().await;
++        self.identify().await?;
++        let (terminal, wire, owned) = self
++            .state
++            .lock()
++            .unwrap()
++            .as_ref()
++            .and_then(|tracked| Some((tracked.terminal.clone(), tracked.wire?, tracked.owned?)))
++            .ok_or("Cannot preserve an unconfirmed terminal session")?;
++        terminal.detach(wire).await?;
++        if !ids(&terminal.list_sessions().await?).contains(&owned) {
++            return Err(
++                "新会话已结束，未保留 / The new terminal session ended before preservation".into(),
++            );
++        }
++        self.complete()?;
++        Ok(owned)
 +    }
 +
 +    /// Explicitly attached sessions are detached. New sessions are removed with
@@ -4182,7 +4199,7 @@ index 0000000000000000000000000000000000000000..a118b06896ee190b5c2e090dc112b89e
 +mod tests;
 diff --git a/src/viewer/tools/recovery/tests.rs b/src/viewer/tools/recovery/tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b02e0078316b2be497920b5cd9d8b70f5723234e
+index 0000000000000000000000000000000000000000..6e95e05e7560b76ecdfda5db0bf7e070a0a449ad
 --- /dev/null
 +++ b/src/viewer/tools/recovery/tests.rs
 @@ -0,0 +1,561 @@
@@ -4499,10 +4516,10 @@ index 0000000000000000000000000000000000000000..b02e0078316b2be497920b5cd9d8b70f
 +        .is_empty());
 +}
 +
-+/// An OPEN that reuses an existing id becomes attachment only. Its initial
-+/// durable intent must be removed without granting recovery ownership.
++/// A transport tag matching an existing stable id is not an attachment and
++/// cannot silently discard durable intent or acquire deletion authority.
 +#[tokio::test]
-+async fn reused_open_never_leaves_a_recovery_deletion_record() {
++async fn reused_route_keeps_unconfirmed_intent_without_deletion_authority() {
 +    let directory = Directory::new();
 +    let registry = super::super::lifecycle::Registry::persistent(
 +        &directory.0,
@@ -4517,10 +4534,10 @@ index 0000000000000000000000000000000000000000..b02e0078316b2be497920b5cd9d8b70f
 +    registry.register(cleanup.clone()).unwrap();
 +    cleanup.opened(9);
 +    cleanup.persist_open().unwrap();
-+    assert!(read(&directory.0, "aaaaaaaaaaaaaaaa")
-+        .unwrap()
-+        .records
-+        .is_empty());
++    let records=read(&directory.0,"aaaaaaaaaaaaaaaa").unwrap().records;
++    assert_eq!(records.len(),1);
++    assert_eq!(records[0].session_id,None);
++    assert!(cleanup.identify().await.is_err());
 +    assert!(host.kills.lock().unwrap().is_empty());
 +}
 +
@@ -5133,10 +5150,15 @@ index 0000000000000000000000000000000000000000..68885f073c27ecd0e006fb77ff92981b
 +    }
 +}
 diff --git a/src/viewer/tools/terminal.rs b/src/viewer/tools/terminal.rs
-index 6af986b358655efbf69a2945fba7c6f5374418ee..9fd482db4ce17a8b4e799f3d7a8efa800018b650 100644
+index 6af986b358655efbf69a2945fba7c6f5374418ee..4a818da598470e2b4c3600252e0e73d2b5e4d04d 100644
 --- a/src/viewer/tools/terminal.rs
 +++ b/src/viewer/tools/terminal.rs
-@@ -5,6 +5,7 @@ use tokio::sync::oneshot;
+@@ -1,10 +1,11 @@
+ //! TERM types and JSON shapes follow src/terminal.rs (including bare LIST_RESP arrays).
+ use super::*;
+-use std::{collections::HashMap,sync::atomic::{AtomicU32,AtomicU64,Ordering}};
++use std::{collections::{HashMap, HashSet},sync::atomic::{AtomicU32,AtomicU64,Ordering}};
+ use tokio::sync::oneshot;
  use serde_json::{json,Value};
  pub const OPEN:u8=1;pub const STDIN:u8=2;pub const RESIZE:u8=3;pub const CLOSE:u8=4;
  pub const STDOUT:u8=5;pub const EXIT:u8=6;pub const ERROR:u8=8;
@@ -5144,7 +5166,41 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..9fd482db4ce17a8b4e799f3d7a8efa80
  pub const LIST_REQ:u8=9;pub const LIST_RESP:u8=10;pub const KILL_REQ:u8=11;pub const KILL_RESP:u8=12;pub const OPEN_RESP:u8=13;
  pub struct Frame {pub kind:u8,pub session:u32,pub payload:Vec<u8>}
  pub fn encode(kind:u8,session:u32,payload:&[u8])->Vec<u8>{
-@@ -56,11 +57,19 @@ impl Terminal {
+@@ -32,10 +33,31 @@ pub enum Event {Output{session:u32,data:Vec<u8>},Exit{session:u32,code:i64},Erro
+ type Pending=Arc<Mutex<HashMap<(u8,u64),oneshot::Sender<Result<Vec<u8>,String>>>>>;
+ struct Request {pending:Pending,key:(u8,u64)}
+ impl Drop for Request {fn drop(&mut self){self.pending.lock().unwrap().remove(&self.key);}}
+-pub struct Terminal {io:Transport,pending:Pending,next:AtomicU32,rpc:AtomicU64,worker:tokio::task::JoinHandle<()>}
++pub struct Terminal {
++    io: Transport,
++
++    pending: Pending,
++
++    next: AtomicU32,
++
++    /// Never reuse a new-session route within this peer: late output must not
++    /// become input to a later client after its predecessor has been closed.
++    next_route: AtomicU32,
++
++    rpc: AtomicU64,
++
++    worker: tokio::task::JoinHandle<()>,
++}
+ impl Drop for Terminal {fn drop(&mut self){self.worker.abort();}}
+ impl Terminal {
+-    pub fn new(io:Transport,mut rx:mpsc::Receiver<Packet>)->(Self,mpsc::Receiver<Event>){
++    pub fn new(io: Transport, rx: mpsc::Receiver<Packet>) -> (Self, mpsc::Receiver<Event>) {
++        // Other controllers may allocate ids on the same host. Start in a
++        // randomized positive namespace rather than deterministically at one.
++        Self::with_route_start(io, rx, rand::random::<u32>() % 0x7fff_ffff + 1)
++    }
++
++    /// Internal constructor lets simulated transports force allocation edges.
++    pub(super) fn with_route_start(io:Transport,mut rx:mpsc::Receiver<Packet>,route_start:u32)->(Self,mpsc::Receiver<Event>){
+         let pending:Pending=Arc::new(Mutex::new(HashMap::new()));let p=pending.clone();let(tx,events)=mpsc::channel(256);
+         let worker=tokio::spawn(async move {
+             let mut decoder=Decoder::default();
+@@ -56,12 +78,21 @@ impl Terminal {
                          EXIT=>Some(Event::Exit{session:f.session,code:serde_json::from_slice::<Value>(&f.payload).ok().and_then(|v|v["exit_code"].as_i64()).unwrap_or(-1)}),
                          ERROR=>Some(Event::Error{session:f.session}),_=>None,
                      };
@@ -5160,29 +5216,116 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..9fd482db4ce17a8b4e799f3d7a8efa80
 +                    }
                      let key=if f.kind==OPEN_RESP {(OPEN_RESP,0)}else{(f.kind,f.session as u64)};
                      let payload=if f.kind==OPEN_RESP {
-                         // Our host puts the new session in the frame header; the official Windows host answers with header 0,
+-                        // Our host puts the new session in the frame header; the official Windows host answers with header 0,
 -                        // so only a nonzero header overrides the JSON body.
-+                        // for our legacy OPEN(0), so only a nonzero header overrides the JSON body.
-                         serde_json::from_slice::<Value>(&f.payload).ok().filter(Value::is_object).map(|mut v|{if f.session!=0{v["session_id"]=json!(f.session);}v.to_string().into_bytes()}).unwrap_or(f.payload)
+-                        serde_json::from_slice::<Value>(&f.payload).ok().filter(Value::is_object).map(|mut v|{if f.session!=0{v["session_id"]=json!(f.session);}v.to_string().into_bytes()}).unwrap_or(f.payload)
++                        // Preserve the transport route separately from the host's JSON. A
++                        // positive Windows frame header is not its stable LIST session id.
++                        serde_json::from_slice::<Value>(&f.payload).ok().filter(Value::is_object)
++                            .map(|body| json!([f.session, body]).to_string().into_bytes()).unwrap_or(f.payload)
                      }else{f.payload};
                      if let Some(t)=p.lock().unwrap().remove(&key){let _=t.send(Ok(payload));}
-@@ -109,21 +118,35 @@ impl Terminal {
-     async fn open_session(&self,id:u32,cols:u16,rows:u16)->Result<u32,String>{
-         // Host TerminalConn handles OPEN(nonzero) as reattachment. The official Windows host rejects an OPEN
-         // without "option" ("terminal open: missing 'option' field", kError 1004); "none" is its plain mode.
+                 }
+@@ -69,7 +100,7 @@ impl Terminal {
+             }
+             for (_,t) in p.lock().unwrap().drain(){let _=t.send(Err("Terminal channel closed or output overflow".into()));}
+         });
+-        (Self{io,pending,next:AtomicU32::new(1),rpc:AtomicU64::new(10),worker},events)
++        (Self{io,pending,next:AtomicU32::new(1),next_route:AtomicU32::new(route_start),rpc:AtomicU64::new(10),worker},events)
+     }
+     async fn request(&self,key:(u8,u64),channel:usize,data:Vec<u8>)->Result<Vec<u8>,String>{
+         if self.worker.is_finished(){return Err("Terminal channel closed".into())}
+@@ -99,31 +130,96 @@ impl Terminal {
+         let id=self.next.fetch_add(1,Ordering::Relaxed);
+         serde_json::from_slice(&self.request((LIST_RESP,id as u64),BINARY,encode(LIST_REQ,id,&[])).await?).map_err(|_|"Invalid terminal session list".into())
+     }
+-    pub async fn open(&self,cols:u16,rows:u16)->Result<u32,String>{
+-        self.open_session(0,cols,rows).await
++    pub async fn open(&self, cols: u16, rows: u16) -> Result<u32, String> {
++        self.open_session(0, 0, cols, rows).await
+     }
+-    pub async fn attach(&self,id:u32,cols:u16,rows:u16)->Result<u32,String>{
+-        if id==0 || !self.list_sessions().await?.iter().any(|s|s["session_id"].as_u64()==Some(id as u64)){return Err("Terminal session no longer exists".into())}
+-        self.open_session(id,cols,rows).await
++
++    /// Allocate a stream tag absent from the remote inventory and local active
++    /// routes. Hosts that use the header as their stable id also get a fresh id.
++    /// The caller serializes OPEN plus ownership identification with other opens.
++    pub async fn open_scoped(
++        &self,
++        before: &[Value],
++        active: &HashSet<u32>,
++        cols: u16,
++        rows: u16,
++    ) -> Result<u32, String> {
++        let remote: HashSet<_> = before
++            .iter()
++            .filter_map(|row| {
++                row["session_id"]
++                    .as_u64()
++                    .and_then(|id| u32::try_from(id).ok())
++            })
++            .collect();
++        let route = loop {
++            let candidate = self.next_route.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
++                |value| value.checked_add(1)).map_err(|_| "终端传输编号已用尽，请在空闲后重连 / Terminal route ids exhausted; reconnect when idle")?;
++            if !remote.contains(&candidate) && !active.contains(&candidate) {
++                break candidate;
++            }
++        };
++        self.open_session(route, 0, cols, rows).await
+     }
+-    async fn open_session(&self,id:u32,cols:u16,rows:u16)->Result<u32,String>{
+-        // Host TerminalConn handles OPEN(nonzero) as reattachment. The official Windows host rejects an OPEN
+-        // without "option" ("terminal open: missing 'option' field", kError 1004); "none" is its plain mode.
 -        let b=self.request((OPEN_RESP,0),BINARY,encode(OPEN,id,json!({"cols":cols.max(1),"rows":rows.max(1),"option":"none"}).to_string().as_bytes())).await?;
-+        let b=self.request((OPEN_RESP,0),BINARY,encode(OPEN,id,json!({"cols":cols.max(1),"rows":rows.max(1),"option":"none","session_id":id}).to_string().as_bytes())).await?;
-         let v:Value=serde_json::from_slice(&b).map_err(|_|"Invalid terminal open response")?;
-         if v["code"].as_i64()!=Some(0){return Err("Terminal open rejected".into())}
-         let id=v["session_id"].as_u64().or_else(||v["session_id"].as_str().and_then(|s|s.parse().ok())).and_then(|n|u32::try_from(n).ok()).filter(|n|*n!=0);
+-        let v:Value=serde_json::from_slice(&b).map_err(|_|"Invalid terminal open response")?;
+-        if v["code"].as_i64()!=Some(0){return Err("Terminal open rejected".into())}
+-        let id=v["session_id"].as_u64().or_else(||v["session_id"].as_str().and_then(|s|s.parse().ok())).and_then(|n|u32::try_from(n).ok()).filter(|n|*n!=0);
 -        // The official Windows host answers {"code":0,"message"} with header 0 and keeps one terminal per
 -        // connection addressed as session 0 (it then prints "[terminal] resumed existing session").
-+        // This legacy client sends OPEN(0), and Windows replies with header 0 and no stable LIST id.
-+        // Native probes also confirmed distinct positive stream tags can coexist on one peer. Such tags
-+        // must be kept separate from stable LIST ids before enabling them in this client and cleanup.
-         if id.is_none(){log::info!("Terminal open response without a session id: keys={:?}; using session 0",v.as_object().map(|o|o.keys().collect::<Vec<_>>()));}
-         Ok(id.unwrap_or(0))
+-        if id.is_none(){log::info!("Terminal open response without a session id: keys={:?}; using session 0",v.as_object().map(|o|o.keys().collect::<Vec<_>>()));}
+-        Ok(id.unwrap_or(0))
++
++    pub async fn attach(&self, id: u32, cols: u16, rows: u16) -> Result<u32, String> {
++        if id == 0
++            || !self
++                .list_sessions()
++                .await?
++                .iter()
++                .any(|row| row["session_id"].as_u64() == Some(id as u64))
++        {
++            return Err("Terminal session no longer exists".into());
++        }
++        // Existing Mac/Linux hosts address reattachment by the stable header id;
++        // Windows also accepts this route with its stable id in the JSON body.
++        self.open_session(id, id, cols, rows).await
++    }
++
++    async fn open_session(
++        &self,
++        route: u32,
++        session: u32,
++        cols: u16,
++        rows: u16,
++    ) -> Result<u32, String> {
++        let payload =
++            json!({"cols":cols.max(1),"rows":rows.max(1),"option":"none","session_id":session});
++        let bytes = self
++            .request(
++                (OPEN_RESP, 0),
++                BINARY,
++                encode(OPEN, route, payload.to_string().as_bytes()),
++            )
++            .await?;
++        let (route, body): (u32, Value) =
++            serde_json::from_slice(&bytes).map_err(|_| "Invalid terminal open response")?;
++        if body["code"].as_i64() != Some(0) {
++            return Err("Terminal open rejected".into());
++        }
++        Ok(route)
      }
++
      pub async fn write(&self,id:u32,data:&[u8])->Result<(),String>{for b in data.chunks(16*1024){self.io.send(BINARY,encode(STDIN,id,b)).await?}Ok(())}
      pub async fn resize(&self,id:u32,cols:u16,rows:u16)->Result<(),String>{self.io.send(BINARY,encode(RESIZE,id,json!({"cols":cols.max(1),"rows":rows.max(1)}).to_string().as_bytes())).await}
      pub async fn close(&self,id:u32)->Result<(),String>{self.io.send(BINARY,encode(CLOSE,id,&[])).await}
@@ -5208,10 +5351,10 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..9fd482db4ce17a8b4e799f3d7a8efa80
  }
  
 diff --git a/src/viewer/tools/terminal_ipc.rs b/src/viewer/tools/terminal_ipc.rs
-index addf567fdd4aa99a4992025e14d3016222a0be34..84a1af413af8233c0aa43c1efa794bd59b4e2999 100644
+index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bdd3418971 100644
 --- a/src/viewer/tools/terminal_ipc.rs
 +++ b/src/viewer/tools/terminal_ipc.rs
-@@ -1,59 +1,520 @@
+@@ -1,59 +1,553 @@
 -//! Local TTY clients share the list process's Terminal; no cloud credentials cross IPC.
 -use super::{terminal::{Terminal,Event},cli};
 -use std::{path::{Path,PathBuf},sync::Arc};
@@ -5258,6 +5401,11 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..84a1af413af8233c0aa43c1efa794bd5
 +    File(file_ipc::Request),
 +
 +    FileDone(file_ipc::Outcome),
++
++    /// Create a persistent remote terminal without owning a local TTY.
++    Create,
++
++    Created(u32),
 +
 +    OpenExec,
 +
@@ -5462,23 +5610,10 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..84a1af413af8233c0aa43c1efa794bd5
 -            accepted=self.listener.accept(),if clients.len()<16=>match accepted{
 -                Ok((socket,_))=>{let(t,opening,active,output)=(t.clone(),opening.clone(),active.clone(),events.subscribe());clients.spawn(async move{let _=serve(socket,t,opening,active,output).await;});},
 -                Err(_)=>break,
--            },
--            _=clients.join_next(),if !clients.is_empty()=>{},
--        }}
--    }
--}
--type Sessions=Arc<std::sync::Mutex<std::collections::HashSet<u32>>>;
--struct Active {id:u32,sessions:Sessions}
--impl Drop for Active {fn drop(&mut self){self.sessions.lock().unwrap().remove(&self.id);}}
--async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Terminal>,opening:Arc<Mutex<()>>,active:Sessions,mut output:broadcast::Receiver<Event>)->Result<(),String>{
--    let first=tokio::time::timeout(super::TIMEOUT,read(&mut socket)).await.map_err(|_|"Local terminal open timeout")??;
--    let Message::Open{session,cols,rows}=first else{return Err("Expected local terminal open".into())};
--    let id={let _guard=opening.lock().await;
--        if session.is_some_and(|id|active.lock().unwrap().contains(&id)){return Err("Terminal session already attached locally".into())}
 +
 +    pub async fn run(self, t: Arc<Terminal>, events: broadcast::Sender<Event>) {
 +        let opening = Arc::new(Mutex::new(()));
-+        let active = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
++        let active: Sessions = Default::default();
 +        let mut clients = JoinSet::new();
 +        loop {
 +            tokio::select! {
@@ -5511,7 +5646,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..84a1af413af8233c0aa43c1efa794bd5
 +        idle_timeout: std::time::Duration,
 +    ) -> Result<(), String> {
 +        let opening = Arc::new(Mutex::new(()));
-+        let active = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
++        let active: Sessions = Default::default();
 +        let mut clients = JoinSet::new();
 +        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 +        let (stop, mut stopping) = mpsc::channel::<(UnixStream, bool)>(4);
@@ -5539,7 +5674,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..84a1af413af8233c0aa43c1efa794bd5
 +                                let _=write(&mut socket,&Message::Snapshot(snapshot)).await;
 +                            },
 +                            Ok(Ok(Message::Features))=>{
-+                                let _=write(&mut socket,&Message::Capabilities(serde_json::json!({"protocol_version":1,"exec":true,"files":files.is_some(),"remove_file":files.is_some(),"status":true}))).await;
++                                let _=write(&mut socket,&Message::Capabilities(serde_json::json!({"protocol_version":1,"exec":true,"files":files.is_some(),"remove_file":files.is_some(),"status":true,"session_create":true,"terminal_multiplexing":true}))).await;
 +                            },
 +                            Ok(Ok(Message::File(request)))=>{let _presence=presence;if let Some(files)=files{files.serve(socket,request).await;}else{let _=write(&mut socket,&Message::Failure("File service unavailable".into())).await;}},
 +                            Ok(Ok(Message::Disconnect))=>{drop(presence);let _=stop.send((socket,false)).await;},
@@ -5601,7 +5736,9 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..84a1af413af8233c0aa43c1efa794bd5
 +    }
 +}
 +
-+type Sessions = Arc<std::sync::Mutex<std::collections::HashSet<u32>>>;
++/// Transport route -> stable remote session id. Never use a route as deletion
++/// authority; attachments must also be excluded by the stable id they target.
++type Sessions = Arc<std::sync::Mutex<std::collections::HashMap<u32, Option<u32>>>>;
 +
 +struct Active {
 +    id: u32,
@@ -5691,8 +5828,9 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..84a1af413af8233c0aa43c1efa794bd5
 +        }
 +        _ => {}
 +    }
++    let is_creation = matches!(first, Message::Create);
 +    let is_execution = matches!(first, Message::OpenExec);
-+    let first = if is_execution {
++    let first = if is_execution || is_creation {
 +        Message::Open {
 +            session: None,
 +            cols: 160,
@@ -5712,24 +5850,49 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..84a1af413af8233c0aa43c1efa794bd5
 +    let cleanup = lifecycle::Cleanup::default();
 +    let opened=async {
 +        let _guard=opening.lock().await;
-+        if session==Some(0) || session.is_some_and(|id|active.lock().unwrap().contains(&id)) {
++        if is_creation && registry.is_none() { return Err("Persistent sessions require a scoped broker".into()); }
++        if session==Some(0) || session.is_some_and(|id| {
++            let active=active.lock().unwrap();
++            active.contains_key(&id) || active.values().any(|stable| *stable==Some(id))
++        }) {
 +            return Err("Terminal session already attached locally or invalid".to_owned())
 +        }
-+        if registry.is_some() && active.lock().unwrap().contains(&0) {
++        if registry.is_some() && active.lock().unwrap().contains_key(&0) {
 +            return Err("该目标的终端帧地址为 0，暂不支持此连接上并发终端会话 / This target uses terminal frame address 0; concurrent terminal sessions on this connection are not yet supported".into())
 +        }
++        let mut before=Vec::new();
 +        if let Some(registry)=&registry {
 +            if session.is_none() {
 +                let recovered=registry.recover(&t).await?;
 +                let pending=recovered.pending.iter().filter(|entry|entry["reason"]!="current_broker").count();
 +                if pending!=0 {log::warn!("Terminal recovery has pending records: count={pending}");}
 +            }
-+            let before=if session.is_none(){t.list_sessions().await?}else{Vec::new()};
++            if session.is_none(){before=t.list_sessions().await?;}
 +            cleanup.track(t.clone(),session.is_some(),&before);
 +            registry.register(cleanup.clone())?;
 +        }
-         let id=match session{Some(id)=>t.attach(id,cols,rows).await?,None=>t.open(cols,rows).await?};
++        let id=match session {
++            Some(id)=>t.attach(id,cols,rows).await?,
++            None if registry.is_some()=> {
++                let routes=active.lock().unwrap().keys().copied().collect();
++                t.open_scoped(&before,&routes,cols,rows).await?
+             },
+-            _=clients.join_next(),if !clients.is_empty()=>{},
+-        }}
+-    }
+-}
+-type Sessions=Arc<std::sync::Mutex<std::collections::HashSet<u32>>>;
+-struct Active {id:u32,sessions:Sessions}
+-impl Drop for Active {fn drop(&mut self){self.sessions.lock().unwrap().remove(&self.id);}}
+-async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Terminal>,opening:Arc<Mutex<()>>,active:Sessions,mut output:broadcast::Receiver<Event>)->Result<(),String>{
+-    let first=tokio::time::timeout(super::TIMEOUT,read(&mut socket)).await.map_err(|_|"Local terminal open timeout")??;
+-    let Message::Open{session,cols,rows}=first else{return Err("Expected local terminal open".into())};
+-    let id={let _guard=opening.lock().await;
+-        if session.is_some_and(|id|active.lock().unwrap().contains(&id)){return Err("Terminal session already attached locally".into())}
+-        let id=match session{Some(id)=>t.attach(id,cols,rows).await?,None=>t.open(cols,rows).await?};
 -        active.lock().unwrap().insert(id);id
++            None=>t.open(cols,rows).await?,
++        };
 +        if let Some(registry)=&registry {
 +            cleanup.opened(id);
 +            if let Some(existing)=session {registry.preserve_attachment(existing)?;}
@@ -5737,7 +5900,9 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..84a1af413af8233c0aa43c1efa794bd5
 +            cleanup.identify().await?;
 +            cleanup.remember_identity().await?;
 +        }
-+        active.lock().unwrap().insert(id);
++        let mut active=active.lock().unwrap();
++        if active.contains_key(&id) { return Err("Terminal transport route is already active".into()); }
++        active.insert(id,session.or_else(||cleanup.owned()));
 +        Ok::<_,String>(id)
 +    }.await;
 +    let id = match opened {
@@ -5761,12 +5926,23 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..84a1af413af8233c0aa43c1efa794bd5
 +            let _ = write(&mut socket, &response).await;
 +            return Err(error);
 +        }
-     };
--    let _active=Active{id,sessions:active};
++    };
 +    let _active = Active {
 +        id,
 +        sessions: active,
-+    };
+     };
+-    let _active=Active{id,sessions:active};
++    if is_creation {
++        let preserved=cleanup.preserve().await;
++        let response=match preserved {
++            Ok(id)=>Message::Created(id),
++            Err(error)=> {
++                let _=tokio::time::timeout(std::time::Duration::from_secs(5),cleanup.finish()).await;
++                Message::Failure(error)
++            },
++        };
++        return write(&mut socket,&response).await;
++    }
 +    let (mut r, mut w) = tokio::io::split(socket);
      let result=async{
 -        write(&mut socket,&Message::Ready(id)).await?;
@@ -5782,7 +5958,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..84a1af413af8233c0aa43c1efa794bd5
          let _reader=super::Abort(tokio::spawn(async move{loop{
              let message=read(&mut r).await;let failed=message.is_err();
              if tx.send(message).await.is_err() || failed{break}
-@@ -71,82 +532,1039 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
+@@ -71,82 +565,1186 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
              },
          }}Ok(())
      }.await;
@@ -6280,10 +6456,19 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..84a1af413af8233c0aa43c1efa794bd5
 +
 +    impl ScopedFixture {
 +        fn new(legacy: bool) -> Self {
++            Self::with_routing(legacy, false)
++        }
++
++        /// Model Windows: positive stream tags differ from stable LIST ids.
++        fn tagged() -> Self {
++            Self::with_routing(false, true)
++        }
++
++        fn with_routing(legacy: bool, tagged: bool) -> Self {
 +            use super::super::{terminal as term, BINARY};
 +            let (tx, mut requests) = mpsc::channel(256);
 +            let (input, rx) = mpsc::channel(256);
-+            let (t, mut events) = Terminal::new(super::super::Transport(Arc::new(Mock(tx))), rx);
++            let (t, mut events) = Terminal::with_route_start(super::super::Transport(Arc::new(Mock(tx))), rx, 1);
 +            let terminal = Arc::new(t);
 +            let (output, _) = broadcast::channel(256);
 +            let sender = output.clone();
@@ -6317,17 +6502,19 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..84a1af413af8233c0aa43c1efa794bd5
 +                            )
 +                        }
 +                        term::OPEN => {
-+                            let id = if frame.session == 0 {
++                            let requested=serde_json::from_slice::<serde_json::Value>(&frame.payload).unwrap()["session_id"].as_u64().unwrap() as u32;
++                            let id = if requested == 0 {
 +                                let id = next;
 +                                next += 1;
 +                                id
 +                            } else {
-+                                frame.session
++                                assert!(sessions.lock().unwrap().contains(&requested));
++                                requested
 +                            };
 +                            sessions.lock().unwrap().insert(id);
 +                            term::encode(
 +                                term::OPEN_RESP,
-+                                if legacy { 0 } else { id },
++                                if legacy { 0 } else if tagged { frame.session } else { id },
 +                                br#"{"code":0}"#,
 +                            )
 +                        }
@@ -6447,6 +6634,142 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..84a1af413af8233c0aa43c1efa794bd5
 +                .entries()
 +                .iter()
 +                .all(|entry| entry.owned().is_none()));
++        })
++        .await
++        .unwrap();
++    }
++
++    /// Separate Windows-style transport tags share a peer while cleanup uses
++    /// distinct stable ids; duplicate attachment is checked by stable identity.
++    #[tokio::test]
++    async fn tagged_clients_route_independently_and_close_only_their_stable_ids() {
++        tokio::time::timeout(std::time::Duration::from_secs(3), async {
++            let fixture = ScopedFixture::tagged();
++            let (mut first, first_task, ready) = fixture.open(None).await;
++            assert!(matches!(
++                ready,
++                Message::ReadyScoped {
++                    session: 1,
++                    owned: Some(9)
++                }
++            ));
++            let (mut second, second_task, ready) = fixture.open(None).await;
++            assert!(matches!(
++                ready,
++                Message::ReadyScoped {
++                    session: 2,
++                    owned: Some(10)
++                }
++            ));
++
++            let (_, duplicate, reply) = fixture.open(Some(9)).await;
++            assert!(matches!(reply, Message::Failure(_)));
++            duplicate.await.unwrap().unwrap_err();
++            for (client, payload) in [
++                (&mut first, vec![1, 0, 255]),
++                (&mut second, vec![2, 0, 254]),
++            ] {
++                write(client, &Message::Input(payload.clone()))
++                    .await
++                    .unwrap();
++                assert!(
++                    matches!(read(client).await.unwrap(),Message::Output(bytes) if bytes==payload)
++                );
++            }
++            write(&mut first, &Message::Close).await.unwrap();
++            assert!(matches!(read(&mut first).await.unwrap(), Message::Closed));
++            first_task.await.unwrap().unwrap();
++            assert_eq!(
++                *fixture.remote.lock().unwrap(),
++                std::collections::BTreeSet::from([7, 10])
++            );
++            write(&mut second, &Message::Input(vec![3])).await.unwrap();
++            assert!(
++                matches!(read(&mut second).await.unwrap(),Message::Output(bytes) if bytes==[3])
++            );
++            drop(second);
++            second_task.await.unwrap().unwrap_err();
++            assert_eq!(
++                *fixture.remote.lock().unwrap(),
++                std::collections::BTreeSet::from([7])
++            );
++        })
++        .await
++        .unwrap();
++    }
++
++    /// Creation transfers ownership only after DETACH and an inventory check.
++    /// It shares a live connection with a temporary terminal and remains after
++    /// that terminal exits, and after an explicit attachment is detached again.
++    #[tokio::test]
++    async fn persistent_creation_survives_other_clients_and_attachment_exit() {
++        tokio::time::timeout(std::time::Duration::from_secs(3), async {
++            let fixture = ScopedFixture::tagged();
++            let (mut temporary, temporary_task, ready) = fixture.open(None).await;
++            assert!(matches!(
++                ready,
++                Message::ReadyScoped {
++                    session: 1,
++                    owned: Some(9)
++                }
++            ));
++            let (mut client, socket) = tokio::io::duplex(16384);
++            let task = tokio::spawn(serve(
++                socket,
++                fixture.terminal.clone(),
++                fixture.opening.clone(),
++                fixture.active.clone(),
++                fixture.output.subscribe(),
++                Some(fixture.registry.clone()),
++            ));
++            write(&mut client, &Message::Create).await.unwrap();
++            assert!(matches!(
++                read(&mut client).await.unwrap(),
++                Message::Created(10)
++            ));
++            task.await.unwrap().unwrap();
++            assert_eq!(
++                *fixture.remote.lock().unwrap(),
++                std::collections::BTreeSet::from([7, 9, 10])
++            );
++
++            write(&mut temporary, &Message::Close).await.unwrap();
++            assert!(matches!(
++                read(&mut temporary).await.unwrap(),
++                Message::Closed
++            ));
++            temporary_task.await.unwrap().unwrap();
++            let (mut attached, attached_task, reply) = fixture.open(Some(10)).await;
++            assert!(matches!(
++                reply,
++                Message::ReadyScoped {
++                    session: 10,
++                    owned: None
++                }
++            ));
++            write(&mut attached, &Message::Close).await.unwrap();
++            assert!(matches!(
++                read(&mut attached).await.unwrap(),
++                Message::Closed
++            ));
++            attached_task.await.unwrap().unwrap();
++            let recovered = fixture.registry.recover(&fixture.terminal).await.unwrap();
++            assert!(recovered.pending.is_empty());
++            assert!(fixture
++                .registry
++                .entries()
++                .iter()
++                .all(|entry| entry.owned().is_none()));
++            assert_eq!(
++                *fixture.remote.lock().unwrap(),
++                std::collections::BTreeSet::from([7, 10])
++            );
++            assert!(!fixture
++                .trace
++                .lock()
++                .unwrap()
++                .iter()
++                .any(|(kind, id)| *kind == super::super::terminal::KILL_REQ && *id == 10));
 +        })
 +        .await
 +        .unwrap();
@@ -6881,7 +7204,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..84a1af413af8233c0aa43c1efa794bd5
      }
  }
 diff --git a/src/viewer/tools/tests.rs b/src/viewer/tools/tests.rs
-index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..666124ffcb100fbb2ecaba025a323d2ac6761e9d 100644
+index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..4b87ed017ae3705880aa9a31484b9573a36f0e7e 100644
 --- a/src/viewer/tools/tests.rs
 +++ b/src/viewer/tools/tests.rs
 @@ -3,11 +3,13 @@ use tokio::io::{AsyncReadExt,AsyncWriteExt};
@@ -6900,7 +7223,7 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..666124ffcb100fbb2ecaba025a323d2a
      let(io,rx,input,mut out)=pair();let(tx,mut host)=mpsc::unbounded_channel();
      let session=crate::file_trans::FileSession::new(tx,Arc::new(std::sync::atomic::AtomicU64::new(1)));
      let server=tokio::spawn(async move{while let Some((c,b))=out.recv().await{assert_eq!(c,CONTROL);assert!(session.handle(&decode_wire(&b).unwrap()));}});
-@@ -192,3 +194,292 @@ async fn terminal_kill_acknowledgement_and_empty_refresh(){
+@@ -192,3 +194,393 @@ async fn terminal_kill_acknowledgement_and_empty_refresh(){
      });
      t.kill(42).await.unwrap();assert!(t.list_sessions().await.unwrap().is_empty());host.await.unwrap();
  }
@@ -7034,10 +7357,13 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..666124ffcb100fbb2ecaba025a323d2a
 +    cleanup.track(terminal.clone(),false,&[]);
 +    cleanup.opened(9);
 +    let server=tokio::spawn(async move {
-+        let (_,data)=out.recv().await.unwrap();
-+        let frame=crate::terminal::decode(&data).unwrap();
-+        assert_eq!(frame.kind,terminal::LIST_REQ);
-+        input.send((BINARY,terminal::encode(terminal::LIST_RESP,frame.session,b"[]"))).await.unwrap();
++        // First establish ownership from LIST; only then may absence prove exit.
++        for rows in [br#"[{"session_id":9}]"#.as_slice(), b"[]".as_slice()] {
++            let (_,data)=out.recv().await.unwrap();
++            let frame=crate::terminal::decode(&data).unwrap();
++            assert_eq!(frame.kind,terminal::LIST_REQ);
++            input.send((BINARY,terminal::encode(terminal::LIST_RESP,frame.session,rows))).await.unwrap();
++        }
 +        assert!(out.recv().await.is_none());
 +    });
 +    cleanup.finish().await.unwrap();
@@ -7192,6 +7518,104 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..666124ffcb100fbb2ecaba025a323d2a
 +
 +    drop(terminal);
 +    assert!(out.recv().await.is_none(),"the local detach key must not be sent as STDIN");
++}
++
++/// A stream route equal to an old stable id never grants deletion ownership.
++/// Only the one new stable LIST id can be cleaned, regardless of frame headers.
++#[tokio::test]
++async fn positive_route_is_not_a_stable_cleanup_id() {
++    let (io, rx, input, mut out) = pair();
++    let (terminal, _events) = terminal::Terminal::new(io, rx);
++    let terminal = Arc::new(terminal);
++    let cleanup = lifecycle::Cleanup::default();
++    cleanup.track(
++        terminal.clone(),
++        false,
++        &[serde_json::json!({"session_id":7})],
++    );
++    cleanup.opened(7);
++    assert_eq!(cleanup.owned(), None);
++    let server = tokio::spawn(async move {
++        for _ in 0..2 {
++            let (_, data) = out.recv().await.unwrap();
++            let frame = crate::terminal::decode(&data).unwrap();
++            assert_eq!(frame.kind, terminal::LIST_REQ);
++            input
++                .send((
++                    BINARY,
++                    terminal::encode(
++                        terminal::LIST_RESP,
++                        frame.session,
++                        br#"[{"session_id":7},{"session_id":99}]"#,
++                    ),
++                ))
++                .await
++                .unwrap();
++        }
++        let (_, data) = out.recv().await.unwrap();
++        let frame = crate::terminal::decode(&data).unwrap();
++        assert_eq!((frame.kind, frame.session), (terminal::KILL_REQ, 99));
++        input
++            .send((
++                BINARY,
++                terminal::encode(terminal::KILL_RESP, 99, br#"{"code":0}"#),
++            ))
++            .await
++            .unwrap();
++    });
++
++    cleanup.identify().await.unwrap();
++    assert_eq!(cleanup.owned(), Some(99));
++    cleanup.finish().await.unwrap();
++    server.await.unwrap();
++}
++
++/// OPEN replies retain their route independently of a conflicting JSON id.
++/// New routes skip both remote stable ids and still-active local stream tags.
++#[tokio::test]
++async fn scoped_routes_skip_remote_and_active_ids_without_reuse() {
++    let (io, rx, input, mut out) = pair();
++    let (terminal, _events) = terminal::Terminal::with_route_start(io, rx, 1);
++    let server = tokio::spawn(async move {
++        for expected in [3, 4] {
++            let (_, data) = out.recv().await.unwrap();
++            let frame = crate::terminal::decode(&data).unwrap();
++            assert_eq!((frame.kind, frame.session), (terminal::OPEN, expected));
++            assert_eq!(
++                serde_json::from_slice::<serde_json::Value>(&frame.payload).unwrap()["session_id"],
++                0
++            );
++            input
++                .send((
++                    BINARY,
++                    terminal::encode(
++                        terminal::OPEN_RESP,
++                        expected,
++                        br#"{"code":0,"session_id":99}"#,
++                    ),
++                ))
++                .await
++                .unwrap();
++        }
++    });
++
++    let before = [serde_json::json!({"session_id":1})];
++    let active = std::collections::HashSet::from([2]);
++    assert_eq!(
++        terminal
++            .open_scoped(&before, &active, 80, 24)
++            .await
++            .unwrap(),
++        3
++    );
++    assert_eq!(
++        terminal
++            .open_scoped(&before, &active, 80, 24)
++            .await
++            .unwrap(),
++        4
++    );
++    server.await.unwrap();
 +}
 diff --git a/src/viewer_main.rs b/src/viewer_main.rs
 index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..8c3c1d4a185bced67eaf08bbfc70108f3cb04a5f 100644

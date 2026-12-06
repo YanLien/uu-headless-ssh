@@ -212,6 +212,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
     };
     let socket = broker::ensure(root, &route.device)?;
     match &options.action {
+        Action::New => broker::require_feature(&socket, "session_create")?,
         Action::Exec(_) => broker::require_feature(&socket, "exec")?,
         Action::File(file) => broker::require_feature(
             &socket,
@@ -252,6 +253,23 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
                 .arg("terminal-exec-local")
                 .arg(&socket)
                 .env("UU_EXEC_REQUEST", payload);
+        }
+        Action::New => {
+            let reply = broker::request(&socket, &json!("Create"), Duration::from_secs(40))?;
+            let id = reply["Created"]
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .filter(|id| *id != 0)
+                .ok_or("新建会话未获确认 / Terminal creation was not acknowledged")?;
+            if options.json {
+                println!(
+                    "{}",
+                    json!({"ok":true,"target":route.name,"session_id":id,"persistent":true})
+                );
+            } else {
+                println!("{}", id);
+            }
+            return Ok(());
         }
         Action::Sessions => {
             let reply = broker::request(&socket, &json!("List"), Duration::from_secs(40))?;
@@ -334,6 +352,7 @@ fn main() {
     let result = cli::parse(&args).and_then(|options| {
         let exec_json=options.json&&matches!(options.action,Action::Exec(_));
         let file_json=options.json&&matches!(options.action,Action::File(_));
+        let create_json=options.json&&options.action==Action::New;
         let exec_target=options.target.clone();
         let check = matches!(options.action, Action::Check);
         let result = (|| {
@@ -359,6 +378,10 @@ fn main() {
             if let Err(error)=&result {
                 println!("{}",json!({"ok":false,"target":exec_target,"exit_code":null,"output":"", "output_kind":"merged_terminal",
                     "timed_out":false,"cancelled":false,"cleanup_confirmed":null,"error":error}));
+            }
+        }else if create_json {
+            if let Err(error)=&result {
+                println!("{}",json!({"ok":false,"target":exec_target,"session_id":null,"error":error}));
             }
         }else if check {
             if let Err(error) = &result {

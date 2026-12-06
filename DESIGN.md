@@ -38,10 +38,10 @@ uu session new TARGET NAME [--json]
 uu session list [TARGET] [--json]
 uu sessions [TARGET] [--json]
 uu session close TARGET NAME [--json]
-uu terminal new TARGET SESSION [--json]
+uu terminal new TARGET SESSION [NAME] [--json]
 uu terminal list TARGET SESSION [--json]
-uu terminal attach TARGET SESSION TERMINAL_ID
-uu terminal close TARGET SESSION TERMINAL_ID... [--json]
+uu terminal attach TARGET SESSION NAME_OR_ID
+uu terminal close TARGET SESSION NAME_OR_ID... [--json]
 uu exec [TARGET] [OPTIONS] -- PROGRAM [ARGS...]
 uu ls TARGET REMOTE [--json]
 uu put TARGET LOCAL REMOTE [--json]
@@ -58,7 +58,7 @@ uu check [TARGET]
 
 - `connect` 只建立或复用连接，并明确保持其空闲生命周期，不创建 Shell。隐式建立的连接仍在最后一个本地客户端离开约 10 秒后退出。
 - `session new` 仅创建空分组；`sessions` 是 `session list` 的短入口，返回名称、UUID、创建时间及登记终端数。
-- `terminal new` 在指定组中创建保留终端；先登记临时清理意图，确认远端稳定 ID 和原始创建时间，将其保存到分组后，才分离并解除自动清理责任。创建失败仍由外层归属句柄处理。
+- `terminal new` 在指定组中创建可命名的保留终端；先登记临时清理意图，确认远端稳定 ID 和原始创建时间，将其保存到分组后，才分离并解除自动清理责任。创建失败仍由外层归属句柄处理。
 - `terminal attach` 同时核对组成员资格、稳定 ID 和创建时间，拒绝跨组接入以及编号复用。离开本地客户端只分离，远端 Shell 继续运行。
 - `terminal close` 只结束指定组内的指定成员，保留组；`session close` 关闭该组全部成员，最后删除组。每个成员的关闭进度独立持久保存，失败或取消不抹去尚未完成的记录。
 - 关闭操作不会删除替代进程：远端记录缺失或创建时间变化时，只清除失效的关联。主动关闭成员会通知对应的本地客户端退出，其他组继续工作。
@@ -71,7 +71,13 @@ uu check [TARGET]
 
 ### 持久分组与传输
 
-私有分组文档只记录组名、UUID、稳定终端 ID 和初始创建时间，不记录命令、输出或凭据。目录权限为 700、文件为 600，读取拒绝 symlink / 特殊文件、错误身份、格式错误和超限文档；写入使用随机暂存、同步和原子替换。单个 profile 最多 128 个分组、1024 个登记终端。
+私有分组文档只记录组名、UUID、终端名称、稳定终端 ID 和初始创建时间，不记录命令、输出或凭据。目录权限为 700、文件为 600，读取拒绝 symlink / 特殊文件、错误身份、格式错误和超限文档；写入使用随机暂存、同步和原子替换。单个 profile 最多 128 个分组、1024 个登记终端。
+
+终端名称在一个 session 内唯一，允许不同 session 使用同名终端。纯数字选择器保留给稳定 ID，名字不允许纯数字或以连字符开头。创建前检查名称，OPEN、归属确认、成员登记与保留交付共用 OPEN 锁，重复创建不会分配多余远端 Shell。接入的名称解析在后台同一锁内完成，随后仍核对成员创建身份；关闭名称列表时先完整解析，缺失名称不会导致部分关闭。
+
+分组文档版本 2 保存终端名称。版本 1 缺少名称的旧成员在内存中补为 `terminal-数字ID`，不改变 ID、创建时间或远端进程；后续成功修改才写入版本 2。自动名字与已有名字冲突时选择未占用后缀。版本 2 的缺失或重复名字被拒绝，不猜测应选择哪个成员。
+
+新命名功能通过 `terminal_names` 协商。旧后台仍能处理无名称创建、数字 ID 接入和关闭；名称操作在发送新请求前拒绝，不强制重启后台。新建显式命名终端的文本结果显示名称、ID 和安全引用的接入命令；原无名称调用保留数字 stdout，并在 stderr 提示名称与接入命令。
 
 session 名称可复用，但 UUID 不复用。远端 OPEN 期间组被关闭并以同名重建时，旧请求不能把终端写入新组。新建终端的成员关系在解除临时清理责任之前保存；崩溃后可能出现已结束的成员记录，列出时标记为 exited，后续显式关闭安全解除失效关联。
 

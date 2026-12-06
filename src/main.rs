@@ -49,10 +49,11 @@ fn terminals(rows: &[Value], json: bool) {
         println!("{}", json!(rows));
         return;
     }
-    println!("{:<14} {:<12} SHELL", "TERMINAL ID", "STATE");
+    println!("{:<22} {:<14} {:<12} SHELL", "NAME", "TERMINAL ID", "STATE");
     for row in rows {
         println!(
-            "{:<14} {:<12} {}",
+            "{:<22} {:<14} {:<12} {}",
+            catalog::display(&row["name"]),
             row.get("terminal_id").unwrap_or(&row["session_id"]),
             catalog::display(&row["state"]),
             catalog::display(&row["shell"])
@@ -74,6 +75,18 @@ fn session_groups(rows: &[Value], json_output: bool) {
             row["terminal_count"]
         );
     }
+}
+
+/// Render metadata arguments as POSIX shell words for a copyable attach command.
+fn shell_word(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_./".contains(&byte))
+    {
+        return value.into();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn group_request(socket: &Path, request: Value) -> Result<Value, String> {
@@ -251,6 +264,19 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
         )?,
         _ => {}
     }
+    let needs_names = match &options.action {
+        Action::Terminal(TerminalOperation::New { name: Some(_), .. }) => true,
+        Action::Terminal(TerminalOperation::Attach { terminal, .. }) => {
+            terminal.parse::<u32>().is_err()
+        }
+        Action::Terminal(TerminalOperation::Close { terminals, .. }) => terminals
+            .iter()
+            .any(|terminal| terminal.parse::<u32>().is_err()),
+        _ => false,
+    };
+    if needs_names {
+        broker::require_feature(&socket, "terminal_names")?;
+    }
     let mut command = Command::new(executable);
     match options.action {
         Action::File(_) => {
@@ -326,26 +352,69 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
             return Ok(());
         }
         Action::Terminal(operation) => match operation {
-            TerminalOperation::Attach { session, id } => {
+            TerminalOperation::Attach { session, terminal } => {
                 command
                     .arg("terminal-group-local")
                     .arg(&socket)
                     .arg(session)
-                    .arg(id.to_string());
+                    .arg(terminal);
             }
-            TerminalOperation::New(name) => {
-                let mut reply =
-                    group_request(&socket, json!({"operation":"terminal_new","name":name}))?;
+            TerminalOperation::New { session, name } => {
+                let mut request = json!({"operation":"terminal_new","name":session});
+                if let Some(name) = &name {
+                    request["terminal_name"] = json!(name);
+                }
+                let mut reply = group_request(&socket, request)?;
                 let id = reply["terminal_id"]
                     .as_u64()
                     .and_then(|id| u32::try_from(id).ok())
                     .filter(|id| *id != 0)
                     .ok_or("新建终端未获确认 / Terminal creation was not acknowledged")?;
+                if let Some(expected) = &name {
+                    if reply["name"].as_str() != Some(expected) {
+                        return Err("终端名称未获确认 / Terminal name was not acknowledged".into());
+                    }
+                }
                 if options.json {
                     reply["target"] = json!(route.name);
                     println!("{reply}");
                 } else {
-                    println!("{id}");
+                    let label = reply["name"]
+                        .as_str()
+                        .filter(|label| !label.is_empty() && !label.chars().any(char::is_control));
+                    let numeric = id.to_string();
+                    let selector = label.unwrap_or(&numeric);
+                    let summary = format!(
+                        "终端 / Terminal: {}   ID: {id}   Session: {session}",
+                        label.unwrap_or("--")
+                    );
+                    let arguments = ["uu", "terminal", "attach", &route.name, &session, selector];
+                    let hint = arguments
+                        .iter()
+                        .all(|argument| !argument.chars().any(char::is_control))
+                        .then(|| {
+                            format!(
+                                "Attach: {}",
+                                arguments
+                                    .into_iter()
+                                    .map(shell_word)
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            )
+                        });
+                    if name.is_some() {
+                        println!("{summary}");
+                        if let Some(hint) = hint {
+                            println!("{hint}");
+                        }
+                    } else {
+                        // Keep ID-only stdout for scripts using the original spelling.
+                        println!("{id}");
+                        eprintln!("{summary}");
+                        if let Some(hint) = hint {
+                            eprintln!("{hint}");
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -358,11 +427,18 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
                 );
                 return Ok(());
             }
-            TerminalOperation::Close { session, ids } => {
-                let mut reply = group_request(
-                    &socket,
-                    json!({"operation":"terminal_close","name":session,"ids":ids}),
-                )?;
+            TerminalOperation::Close { session, terminals } => {
+                let numeric = terminals
+                    .iter()
+                    .map(|terminal| terminal.parse::<u32>())
+                    .collect::<Result<Vec<_>, _>>();
+                let request = match numeric {
+                    Ok(ids) => json!({"operation":"terminal_close","name":session,"ids":ids}),
+                    Err(_) => {
+                        json!({"operation":"terminal_close_selected","name":session,"terminals":terminals})
+                    }
+                };
+                let mut reply = group_request(&socket, request)?;
                 reply["target"] = json!(route.name);
                 println!("{reply}");
                 return Ok(());

@@ -17,10 +17,10 @@ pub const HELP: &str = "uu — 通过 UU 连接远端终端 / Remote terminals o
   uu session new TARGET NAME        新建会话分组 / Create a session group\n\
   uu sessions [TARGET] [--json]      列出会话分组 / List session groups\n\
   uu session close TARGET NAME      结束会话及其终端 / Close a session and its terminals\n\
-  uu terminal new TARGET SESSION    在会话中新建终端 / Create a terminal in a session\n\
+  uu terminal new TARGET SESSION [NAME]  新建并命名终端 / Create a named terminal\n\
   uu terminal list TARGET SESSION   列出会话中的终端 / List terminals in a session\n\
-  uu terminal attach TARGET SESSION ID  接入终端 / Attach to a terminal\n\
-  uu terminal close TARGET SESSION ID... 结束指定终端 / Close terminals\n\
+  uu terminal attach TARGET SESSION NAME_OR_ID  接入指定终端 / Attach by name or ID\n\
+  uu terminal close TARGET SESSION NAME_OR_ID... 结束指定终端 / Close terminals\n\
   uu disconnect [TARGET]             关闭空闲共享连接 / Close an idle shared connection\n\
   uu cleanup [TARGET]                清理确认归属的临时终端残留 / Recover owned orphaned terminals\n\
   uu cleanup [TARGET] --list         离线查看清理记录 / Inspect local cleanup records\n\
@@ -84,13 +84,22 @@ pub enum SessionOperation {
 
 #[derive(Debug, PartialEq)]
 pub enum TerminalOperation {
-    New(String),
+    New {
+        session: String,
+        name: Option<String>,
+    },
 
     List(String),
 
-    Attach { session: String, id: u32 },
+    Attach {
+        session: String,
+        terminal: String,
+    },
 
-    Close { session: String, ids: Vec<u32> },
+    Close {
+        session: String,
+        terminals: Vec<String>,
+    },
 }
 
 fn group(value: &str) -> Result<String, String> {
@@ -105,6 +114,26 @@ fn group(value: &str) -> Result<String, String> {
         return Err("会话名称无效 / Invalid session name".into());
     }
     Ok(value.into())
+}
+
+fn terminal_name(value: &str) -> Result<String, String> {
+    let name = group(value).map_err(|_| "终端名称无效 / Invalid terminal name".to_string())?;
+    if name.starts_with('-') || name.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(
+            "终端名称不能是纯数字或以 - 开头 / Terminal names cannot be numeric or start with -"
+                .into(),
+        );
+    }
+    Ok(name)
+}
+
+fn terminal_selector(value: &str) -> Result<String, String> {
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        terminal_id(value)?;
+        Ok(value.into())
+    } else {
+        terminal_name(value)
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -257,11 +286,12 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         ["session","list"] => (Action::Sessions,None),
         ["session","list",target] => (Action::Sessions,Some((*target).into())),
         ["session","close",target,name] => (Action::Session(SessionOperation::Close(group(name)?)),Some((*target).into())),
-        ["terminal","new",target,name] => (Action::Terminal(TerminalOperation::New(group(name)?)),Some((*target).into())),
+        ["terminal","new",target,session] => (Action::Terminal(TerminalOperation::New{session:group(session)?,name:None}),Some((*target).into())),
+        ["terminal","new",target,session,name] => (Action::Terminal(TerminalOperation::New{session:group(session)?,name:Some(terminal_name(name)?)}),Some((*target).into())),
         ["terminal","list",target,name] => (Action::Terminal(TerminalOperation::List(group(name)?)),Some((*target).into())),
-        ["terminal","attach",target,name,id] => (Action::Terminal(TerminalOperation::Attach{session:group(name)?,id:terminal_id(id)?}),Some((*target).into())),
+        ["terminal","attach",target,name,id] => (Action::Terminal(TerminalOperation::Attach{session:group(name)?,terminal:terminal_selector(id)?}),Some((*target).into())),
         ["terminal","close",target,name,ids @ ..] if !ids.is_empty() && ids.len()<=128 =>
-            (Action::Terminal(TerminalOperation::Close{session:group(name)?,ids:ids.iter().map(|id|terminal_id(id)).collect::<Result<_,_>>()?}),Some((*target).into())),
+            (Action::Terminal(TerminalOperation::Close{session:group(name)?,terminals:ids.iter().map(|id|terminal_selector(id)).collect::<Result<_,_>>()?}),Some((*target).into())),
         ["new"] => (Action::New, None),
         ["new", target] => (Action::New, Some((*target).to_owned())),
         ["connect"] => (Action::Connect, None),
@@ -314,7 +344,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                     | Action::Connect
                     | Action::Session(_)
                     | Action::Terminal(
-                        TerminalOperation::New(_)
+                        TerminalOperation::New { .. }
                             | TerminalOperation::List(_)
                             | TerminalOperation::Close { .. }
                     )
@@ -580,7 +610,7 @@ mod tests {
             options.action,
             Action::Terminal(TerminalOperation::Attach {
                 session: "dev".into(),
-                id: 2147483650
+                terminal: "2147483650".into()
             })
         );
         let options = parse(&["connect", "pc", "--json"].map(str::to_owned)).unwrap();
@@ -590,6 +620,41 @@ mod tests {
             vec!["session", "new", "pc", "../dev"],
             vec!["terminal", "new", "pc"],
             vec!["terminal", "close", "pc", "dev", "0"],
+        ] {
+            assert!(parse(
+                &words
+                    .iter()
+                    .map(|word| word.to_string())
+                    .collect::<Vec<_>>()
+            )
+            .is_err());
+        }
+    }
+
+    /// Explicit names and numeric ids select terminals at the same position.
+    #[test]
+    fn terminal_names_and_ids_are_unambiguous() {
+        let options = parse(&["terminal", "new", "pc", "dev", "api"].map(str::to_owned)).unwrap();
+        assert_eq!(
+            options.action,
+            Action::Terminal(TerminalOperation::New {
+                session: "dev".into(),
+                name: Some("api".into())
+            })
+        );
+        let options =
+            parse(&["terminal", "attach", "pc", "dev", "api"].map(str::to_owned)).unwrap();
+        assert_eq!(
+            options.action,
+            Action::Terminal(TerminalOperation::Attach {
+                session: "dev".into(),
+                terminal: "api".into()
+            })
+        );
+        for words in [
+            vec!["terminal", "new", "pc", "dev", "123"],
+            vec!["terminal", "attach", "pc", "dev", "0"],
+            vec!["terminal", "attach", "pc", "dev", "4294967296"],
         ] {
             assert!(parse(
                 &words

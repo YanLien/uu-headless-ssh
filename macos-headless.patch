@@ -3192,10 +3192,10 @@ index 997046445afab2ff76fb5a8e62f9fd8a9fa5f8c2..1174559d84ada2036ce901a2fe8be18f
                      if let Some(mut d)=open.remove(&index){
 diff --git a/src/viewer/tools/groups.rs b/src/viewer/tools/groups.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1cf2988db7047bf76e8bf7b2cbbd35a74b4d22b5
+index 0000000000000000000000000000000000000000..c7c27f064fe59b207f5e41939c8d63ab2d668963
 --- /dev/null
 +++ b/src/viewer/tools/groups.rs
-@@ -0,0 +1,470 @@
+@@ -0,0 +1,625 @@
 +//! Named logical sessions group independent remote terminals. Only names,
 +//! stable ids and creation timestamps persist; UU authentication and terminal
 +//! contents never enter this file. The broker serializes remote mutations.
@@ -3217,22 +3217,44 @@ index 0000000000000000000000000000000000000000..1cf2988db7047bf76e8bf7b2cbbd35a7
 +#[derive(Clone, Serialize, Deserialize)]
 +#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 +pub enum Request {
-+    SessionNew { name: String },
++    SessionNew {
++        name: String,
++    },
 +
 +    SessionList,
 +
-+    SessionClose { name: String },
++    SessionClose {
++        name: String,
++    },
 +
-+    TerminalNew { name: String },
++    TerminalNew {
++        name: String,
 +
-+    TerminalList { name: String },
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        terminal_name: Option<String>,
++    },
 +
-+    TerminalClose { name: String, ids: Vec<u32> },
++    TerminalList {
++        name: String,
++    },
++
++    TerminalClose {
++        name: String,
++        ids: Vec<u32>,
++    },
++
++    TerminalCloseSelected {
++        name: String,
++        terminals: Vec<String>,
++    },
 +}
 +
 +#[derive(Clone, Serialize, Deserialize)]
 +#[serde(deny_unknown_fields)]
 +pub struct Member {
++    #[serde(default)]
++    pub name: String,
++
 +    pub terminal_id: u32,
 +
 +    pub created_at_ms: u64,
@@ -3283,6 +3305,25 @@ index 0000000000000000000000000000000000000000..1cf2988db7047bf76e8bf7b2cbbd35a7
 +            .all(|c| c.is_alphanumeric() || "-_.".contains(c))
 +}
 +
++/// Numeric selectors belong to stable ids; named terminals never shadow one.
++pub fn valid_terminal_name(name: &str) -> bool {
++    valid_name(name) && !name.starts_with('-') && !name.bytes().all(|byte| byte.is_ascii_digit())
++}
++
++fn available_name(id: u32, used: &HashSet<String>) -> String {
++    let base = format!("terminal-{id}");
++    if !used.contains(&base) {
++        return base;
++    }
++    for suffix in 2.. {
++        let candidate = format!("{base}-{suffix}");
++        if !used.contains(&candidate) {
++            return candidate;
++        }
++    }
++    unreachable!()
++}
++
 +fn timestamp() -> u64 {
 +    std::time::SystemTime::now()
 +        .duration_since(std::time::UNIX_EPOCH)
@@ -3305,7 +3346,7 @@ index 0000000000000000000000000000000000000000..1cf2988db7047bf76e8bf7b2cbbd35a7
 +        Self(Arc::new(Inner {
 +            path: None,
 +            document: Mutex::new(Document {
-+                version: 1,
++                version: 2,
 +                device: "fixture".into(),
 +                scope: "fixture".into(),
 +                sessions: BTreeMap::new(),
@@ -3327,7 +3368,7 @@ index 0000000000000000000000000000000000000000..1cf2988db7047bf76e8bf7b2cbbd35a7
 +        let scope = recovery::scope(user, controller);
 +        let path = directory.join(format!("{}-{scope}.json", recovery::stem(device)?));
 +        let mut document = Document {
-+            version: 1,
++            version: 2,
 +            device: device.into(),
 +            scope,
 +            sessions: BTreeMap::new(),
@@ -3341,10 +3382,10 @@ index 0000000000000000000000000000000000000000..1cf2988db7047bf76e8bf7b2cbbd35a7
 +                if bytes.len() as u64 > LIMIT {
 +                    return Err("会话记录超出大小限制 / Session metadata exceeds size limit".into());
 +                }
-+                let saved: Document = serde_json::from_slice(&bytes).map_err(|_| {
++                let mut saved: Document = serde_json::from_slice(&bytes).map_err(|_| {
 +                    "会话记录无效，原文件已保留 / Invalid session metadata; original file preserved"
 +                })?;
-+                if saved.version != 1
++                if ![1, 2].contains(&saved.version)
 +                    || saved.device != device
 +                    || saved.scope != document.scope
 +                    || saved.sessions.len() > 128
@@ -3354,9 +3395,30 @@ index 0000000000000000000000000000000000000000..1cf2988db7047bf76e8bf7b2cbbd35a7
 +                            .into(),
 +                    );
 +                }
++                let legacy = saved.version == 1;
 +                let mut ids = HashSet::new();
 +                let mut total = 0;
-+                for (name, session) in &saved.sessions {
++                for (name, session) in &mut saved.sessions {
++                    let mut labels = HashSet::new();
++                    for member in &session.terminals {
++                        if !member.name.is_empty()
++                            && (!valid_terminal_name(&member.name)
++                                || !labels.insert(member.name.clone()))
++                        {
++                            return Err(
++                                "终端名称无效或重复 / Invalid or duplicate terminal name".into()
++                            );
++                        }
++                    }
++                    for member in &mut session.terminals {
++                        if member.name.is_empty() {
++                            if !legacy {
++                                return Err("终端名称缺失 / Missing terminal name".into());
++                            }
++                            member.name = available_name(member.terminal_id, &labels);
++                            labels.insert(member.name.clone());
++                        }
++                    }
 +                    total += session.terminals.len();
 +                    if !valid_name(name)
 +                        || session.name != *name
@@ -3378,6 +3440,7 @@ index 0000000000000000000000000000000000000000..1cf2988db7047bf76e8bf7b2cbbd35a7
 +                if total > 1024 {
 +                    return Err("登记终端数量超限 / Too many managed terminals".into());
 +                }
++                saved.version = 2;
 +                document = saved;
 +            }
 +            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -3500,6 +3563,27 @@ index 0000000000000000000000000000000000000000..1cf2988db7047bf76e8bf7b2cbbd35a7
 +            .collect::<Vec<_>>())
 +    }
 +
++    /// Check explicit label availability before OPEN. The broker keeps its
++    /// opening guard through registration, while add_named also rechecks it.
++    pub fn prepare_terminal(&self, name: &str, label: Option<&str>) -> Result<String, String> {
++        let identity = self.identity(name)?;
++        if let Some(label) = label {
++            if !valid_terminal_name(label) {
++                return Err("终端名称无效，纯数字保留给 ID / Invalid terminal name; numeric selectors are reserved for ids".into());
++            }
++            if self
++                .members(name)?
++                .iter()
++                .any(|member| member.name == label)
++            {
++                return Err(
++                    "该会话内终端名称已存在 / Terminal name already exists in this session".into(),
++                );
++            }
++        }
++        Ok(identity)
++    }
++
 +    pub fn add(
 +        &self,
 +        name: &str,
@@ -3507,8 +3591,23 @@ index 0000000000000000000000000000000000000000..1cf2988db7047bf76e8bf7b2cbbd35a7
 +        terminal_id: u32,
 +        created_at_ms: u64,
 +    ) -> Result<(), String> {
++        self.add_named(name, identity, terminal_id, created_at_ms, None)
++            .map(|_| ())
++    }
++
++    pub fn add_named(
++        &self,
++        name: &str,
++        identity: &str,
++        terminal_id: u32,
++        created_at_ms: u64,
++        label: Option<&str>,
++    ) -> Result<String, String> {
 +        if terminal_id == 0 || created_at_ms == 0 {
 +            return Err("无法登记未经确认的终端 / Cannot register an unconfirmed terminal".into());
++        }
++        if label.is_some_and(|label| !valid_terminal_name(label)) {
++            return Err("终端名称无效 / Invalid terminal name".into());
 +        }
 +        self.update(|document| {
 +            if document.sessions.values().any(|session| {
@@ -3540,12 +3639,68 @@ index 0000000000000000000000000000000000000000..1cf2988db7047bf76e8bf7b2cbbd35a7
 +                        .into(),
 +                );
 +            }
++            let used = session
++                .terminals
++                .iter()
++                .map(|member| member.name.clone())
++                .collect();
++            let label = label
++                .map(str::to_owned)
++                .unwrap_or_else(|| available_name(terminal_id, &used));
++            if used.contains(&label) {
++                return Err(
++                    "该会话内终端名称已存在 / Terminal name already exists in this session".into(),
++                );
++            }
 +            session.terminals.push(Member {
++                name: label.clone(),
 +                terminal_id,
 +                created_at_ms,
 +            });
-+            Ok(())
++            Ok(label)
 +        })
++    }
++
++    /// Resolve inside the selected session only; id and label namespaces cannot
++    /// overlap, and missing selectors never fall back to a different terminal.
++    pub fn resolve_terminal(&self, name: &str, selector: &str) -> Result<Member, String> {
++        let members = self.members(name)?;
++        let member = if !selector.is_empty() && selector.bytes().all(|byte| byte.is_ascii_digit()) {
++            let id = selector
++                .parse::<u32>()
++                .ok()
++                .filter(|id| *id != 0)
++                .ok_or("终端 ID 无效 / Invalid terminal id")?;
++            members.into_iter().find(|member| member.terminal_id == id)
++        } else {
++            if !valid_terminal_name(selector) {
++                return Err("终端名称无效 / Invalid terminal name".into());
++            }
++            members.into_iter().find(|member| member.name == selector)
++        };
++        member.ok_or_else(|| {
++            "指定会话内没有该终端 / Terminal not found in the selected session".into()
++        })
++    }
++
++    pub async fn close_selected(
++        &self,
++        terminal: &Terminal,
++        name: &str,
++        selectors: &[String],
++    ) -> Result<Value, String> {
++        if selectors.is_empty() || selectors.len() > 128 {
++            return Err("终端选择数量无效 / Invalid terminal selection count".into());
++        }
++        // Resolve the entire selection before the first remote mutation.
++        let ids = selectors
++            .iter()
++            .map(|selector| {
++                self.resolve_terminal(name, selector)
++                    .map(|member| member.terminal_id)
++            })
++            .collect::<Result<Vec<_>, _>>()?;
++        self.close(terminal, name, Some(&ids)).await
 +    }
 +
 +    fn members(&self, name: &str) -> Result<Vec<Member>, String> {
@@ -3578,7 +3733,7 @@ index 0000000000000000000000000000000000000000..1cf2988db7047bf76e8bf7b2cbbd35a7
 +            .iter()
 +            .map(|member| {
 +                let row = rows.iter().find(|row| matches(member, row));
-+                json!({"terminal_id":member.terminal_id,"created_at_ms":member.created_at_ms,
++                json!({"name":member.name,"terminal_id":member.terminal_id,"created_at_ms":member.created_at_ms,
 +                "state":row.and_then(|row|row.get("state")).cloned().unwrap_or(json!("exited")),
 +                "shell":row.and_then(|row|row.get("shell")).cloned().unwrap_or(Value::Null)})
 +            })
@@ -3668,10 +3823,10 @@ index 0000000000000000000000000000000000000000..1cf2988db7047bf76e8bf7b2cbbd35a7
 +mod tests;
 diff --git a/src/viewer/tools/groups/tests.rs b/src/viewer/tools/groups/tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1eb3586b9b4eff63f0b6154ef6d98e749a55214f
+index 0000000000000000000000000000000000000000..1fe41980b8f43e8dcbff7d31b63e9b86b880148d
 --- /dev/null
 +++ b/src/viewer/tools/groups/tests.rs
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,359 @@
 +//! Persistence is real; the host below replaces only TERM inventory and KILL.
 +//! Fixtures record operation ids, never terminal input, output or credentials.
 +use super::*;
@@ -3917,6 +4072,119 @@ index 0000000000000000000000000000000000000000..1eb3586b9b4eff63f0b6154ef6d98e74
 +        .is_err());
 +    assert!(host.kills.lock().unwrap().is_empty());
 +    assert_eq!(store.members("dev").unwrap().len(), 1);
++}
++
++/// Labels are unique within a session and may repeat in a different session.
++/// Numeric ids and names must select the same member without global fallback.
++#[test]
++fn terminal_names_are_scoped_and_never_shadow_numeric_ids() {
++    let store = Store::default();
++    store.create("dev").unwrap();
++    store.create("build").unwrap();
++    let dev = store.identity("dev").unwrap();
++    let build = store.identity("build").unwrap();
++    store.add_named("dev", &dev, 9, 100, Some("api")).unwrap();
++    store
++        .add_named("build", &build, 10, 200, Some("api"))
++        .unwrap();
++    assert_eq!(store.resolve_terminal("dev", "api").unwrap().terminal_id, 9);
++    assert_eq!(store.resolve_terminal("dev", "9").unwrap().name, "api");
++    assert_eq!(
++        store.resolve_terminal("build", "api").unwrap().terminal_id,
++        10
++    );
++    assert!(store.resolve_terminal("dev", "10").is_err());
++    assert!(store.prepare_terminal("dev", Some("api")).is_err());
++    assert!(store.add_named("dev", &dev, 11, 300, Some("api")).is_err());
++    for name in ["9", "0", "-api", "../api"] {
++        assert!(store.prepare_terminal("dev", Some(name)).is_err());
++    }
++    assert_eq!(store.terminals("dev", &[]).unwrap()[0]["name"], "api");
++}
++
++/// Reading version-one metadata fills stable labels in memory and keeps the
++/// original file intact. A later successful write commits the complete v2 form.
++#[test]
++fn legacy_member_ids_migrate_without_recreating_remote_terminals() {
++    let directory = Directory::new();
++    let store = directory.store("account", "controller");
++    store.create("dev").unwrap();
++    store
++        .add("dev", &store.identity("dev").unwrap(), 9, 100)
++        .unwrap();
++    let path = store.0.path.as_ref().unwrap();
++    let mut old: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
++    old["version"] = json!(1);
++    old["sessions"]["dev"]["terminals"][0]
++        .as_object_mut()
++        .unwrap()
++        .remove("name");
++    let bytes = serde_json::to_vec(&old).unwrap();
++    std::fs::write(path, &bytes).unwrap();
++
++    let reopened = directory.store("account", "controller");
++    let member = reopened.resolve_terminal("dev", "terminal-9").unwrap();
++    assert_eq!((member.terminal_id, member.created_at_ms), (9, 100));
++    assert_eq!(std::fs::read(path).unwrap(), bytes);
++    reopened
++        .add_named(
++            "dev",
++            &reopened.identity("dev").unwrap(),
++            10,
++            200,
++            Some("api"),
++        )
++        .unwrap();
++    let current: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
++    assert_eq!(current["version"], 2);
++    assert_eq!(
++        current["sessions"]["dev"]["terminals"][0]["name"],
++        "terminal-9"
++    );
++}
++
++/// Duplicate persisted labels are rejected rather than selecting an arbitrary
++/// process after restart; the corrupt file is preserved for review.
++#[test]
++fn duplicate_persisted_terminal_names_are_not_adopted() {
++    let directory = Directory::new();
++    let store = directory.store("account", "controller");
++    store.create("dev").unwrap();
++    let token = store.identity("dev").unwrap();
++    store.add_named("dev", &token, 9, 100, Some("api")).unwrap();
++    store
++        .add_named("dev", &token, 10, 200, Some("logs"))
++        .unwrap();
++    let path = store.0.path.as_ref().unwrap();
++    let mut document: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
++    document["sessions"]["dev"]["terminals"][1]["name"] = json!("api");
++    let bytes = serde_json::to_vec(&document).unwrap();
++    std::fs::write(path, &bytes).unwrap();
++    assert!(Store::open(&directory.0, "aaaaaaaaaaaaaaaa", "account", "controller").is_err());
++    assert_eq!(std::fs::read(path).unwrap(), bytes);
++}
++
++/// Resolve every name before KILL so one missing selector cannot partially
++/// close another selected terminal or target a name from a different session.
++#[tokio::test]
++async fn named_close_validates_the_whole_selection_before_mutation() {
++    let store = Store::default();
++    store.create("dev").unwrap();
++    store
++        .add_named("dev", &store.identity("dev").unwrap(), 9, 100, Some("api"))
++        .unwrap();
++    let host = Host::new(vec![json!({"session_id":9,"created_at_ms":100})]);
++    assert!(store
++        .close_selected(&host.terminal, "dev", &["api".into(), "missing".into()])
++        .await
++        .is_err());
++    assert!(host.kills.lock().unwrap().is_empty());
++    store
++        .close_selected(&host.terminal, "dev", &["api".into()])
++        .await
++        .unwrap();
++    assert_eq!(*host.kills.lock().unwrap(), vec![9]);
++    assert!(store.require("dev").is_ok());
 +}
 diff --git a/src/viewer/tools/lifecycle.rs b/src/viewer/tools/lifecycle.rs
 new file mode 100644
@@ -6086,10 +6354,10 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..4a818da598470e2b4c3600252e0e73d2
  }
  
 diff --git a/src/viewer/tools/terminal_ipc.rs b/src/viewer/tools/terminal_ipc.rs
-index addf567fdd4aa99a4992025e14d3016222a0be34..941489435147bf255918e41c608f6537e3389da7 100644
+index addf567fdd4aa99a4992025e14d3016222a0be34..6de8e40b2880fd12d9a5d6e92ea5d0b0bd98e7ef 100644
 --- a/src/viewer/tools/terminal_ipc.rs
 +++ b/src/viewer/tools/terminal_ipc.rs
-@@ -1,59 +1,639 @@
+@@ -1,59 +1,669 @@
 -//! Local TTY clients share the list process's Terminal; no cloud credentials cross IPC.
 -use super::{terminal::{Terminal,Event},cli};
 -use std::{path::{Path,PathBuf},sync::Arc};
@@ -6145,6 +6413,16 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..941489435147bf255918e41c608f6537
 +        name: String,
 +
 +        terminal_id: u32,
++
++        cols: u16,
++
++        rows: u16,
++    },
++
++    AttachNamedTerminal {
++        name: String,
++
++        terminal: String,
 +
 +        cols: u16,
 +
@@ -6431,7 +6709,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..941489435147bf255918e41c608f6537
 +                                let _=write(&mut socket,&Message::Snapshot(snapshot)).await;
 +                            },
 +                            Ok(Ok(Message::Features))=>{
-+                                let _=write(&mut socket,&Message::Capabilities(serde_json::json!({"protocol_version":1,"exec":true,"files":files.is_some(),"remove_file":files.is_some(),"status":true,"session_create":true,"terminal_multiplexing":true,"session_groups":true,"connection_session":true}))).await;
++                                let _=write(&mut socket,&Message::Capabilities(serde_json::json!({"protocol_version":1,"exec":true,"files":files.is_some(),"remove_file":files.is_some(),"status":true,"session_create":true,"terminal_multiplexing":true,"session_groups":true,"connection_session":true,"terminal_names":true}))).await;
 +                            },
 +                            Ok(Ok(Message::Connect))=>{
 +                                pinned.store(true,std::sync::atomic::Ordering::SeqCst);
@@ -6549,11 +6827,19 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..941489435147bf255918e41c608f6537
 +    registry: Option<lifecycle::Registry>,
 +) -> Result<(), String> {
 +    let creation_group=match &first {
-+        Message::Group(super::groups::Request::TerminalNew{name})=>Some(name.clone()),
++        Message::Group(super::groups::Request::TerminalNew{name,..})=>Some(name.clone()),
++        _=>None,
++    };
++    let creation_label=match &first {
++        Message::Group(super::groups::Request::TerminalNew{terminal_name,..})=>terminal_name.clone(),
++        _=>None,
++    };
++    let attachment_selector=match &first {
++        Message::AttachNamedTerminal{terminal,..}=>Some(terminal.clone()),
 +        _=>None,
 +    };
 +    let attachment_group=match &first {
-+        Message::AttachTerminal{name,..}=>Some(name.clone()),
++        Message::AttachTerminal{name,..}|Message::AttachNamedTerminal{name,..}=>Some(name.clone()),
 +        _=>None,
 +    };
 +    match first {
@@ -6568,6 +6854,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..941489435147bf255918e41c608f6537
 +                    super::groups::Request::TerminalList{name}=>registry.groups.terminals(name,&t.list_sessions().await?),
 +                    super::groups::Request::SessionClose{name}=>registry.groups.close(&t,name,None).await,
 +                    super::groups::Request::TerminalClose{name,ids}=>registry.groups.close(&t,name,Some(ids)).await,
++                    super::groups::Request::TerminalCloseSelected{name,terminals}=>registry.groups.close_selected(&t,name,terminals).await,
 +                    _=>unreachable!(),
 +                }
 +            }.await;
@@ -6643,24 +6930,32 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..941489435147bf255918e41c608f6537
 +        }
 +    } else if let Message::AttachTerminal{terminal_id,cols,rows,..}=first {
 +        Message::Open{session:Some(terminal_id),cols,rows}
++    } else if let Message::AttachNamedTerminal{cols,rows,..}=first {
++        Message::Open{session:None,cols,rows}
 +    } else {
 +        first
 +    };
 +    let Message::Open {
-+        session,
++        mut session,
 +        cols,
 +        rows,
 +    } = first
 +    else {
 +        return Err("Expected local terminal open".into());
 +    };
++    // Names are resolved and registered in the same serialized transaction.
++    // A duplicate label cannot race another OPEN before it becomes visible.
++    let opening_guard=opening.lock().await;
 +    let cleanup = lifecycle::Cleanup::default();
 +    let (stop,mut stopped)=tokio::sync::watch::channel(false);
 +    let mut group_identity=None;
 +    let opened=async {
-+        let _guard=opening.lock().await;
 +        if let Some(name)=&creation_group {
-+            group_identity=Some(registry.as_ref().ok_or("会话管理服务不可用 / Session service unavailable")?.groups.identity(name)?);
++            group_identity=Some(registry.as_ref().ok_or("会话管理服务不可用 / Session service unavailable")?.groups.prepare_terminal(name,creation_label.as_deref())?);
++        }
++        if let Some(selector)=&attachment_selector {
++            let name=attachment_group.as_deref().ok_or("缺少会话名称 / Missing session name")?;
++            session=Some(registry.as_ref().ok_or("会话管理服务不可用 / Session service unavailable")?.groups.resolve_terminal(name,selector)?.terminal_id);
 +        }
 +        if let Some(name)=&attachment_group {
 +            registry.as_ref().ok_or("会话管理服务不可用 / Session service unavailable")?.groups.validate_attachment(name,session.ok_or("缺少终端编号 / Missing terminal id")?,&t.list_sessions().await?)?;
@@ -6741,29 +7036,32 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..941489435147bf255918e41c608f6537
 +            let _ = write(&mut socket, &response).await;
 +            return Err(error);
 +        }
-+    };
+     };
+-    let _active=Active{id,sessions:active};
 +    let _active = Active {
 +        id,
 +        sessions: active,
-     };
--    let _active=Active{id,sessions:active};
++    };
 +    if is_creation {
++        let mut terminal_name=None;
 +        let preserved=async {
 +            if let Some(name)=&creation_group {
-+                registry.as_ref().ok_or("会话管理服务不可用 / Session service unavailable")?.groups.add(name,group_identity.as_deref().ok_or("缺少会话身份 / Missing session identity")?,
-+                    cleanup.owned().ok_or("缺少终端身份 / Missing terminal identity")?,cleanup.creation_time().ok_or("无法确认终端创建时间 / Terminal creation time unavailable")?)?;
++                terminal_name=Some(registry.as_ref().ok_or("会话管理服务不可用 / Session service unavailable")?.groups.add_named(name,group_identity.as_deref().ok_or("缺少会话身份 / Missing session identity")?,
++                    cleanup.owned().ok_or("缺少终端身份 / Missing terminal identity")?,cleanup.creation_time().ok_or("无法确认终端创建时间 / Terminal creation time unavailable")?,creation_label.as_deref())?);
 +            }
 +            cleanup.preserve().await
 +        }.await;
 +        let response=match preserved {
-+            Ok(id)=>if let Some(name)=&creation_group {Message::GroupResult(serde_json::json!({"ok":true,"session":name,"terminal_id":id,"persistent":true}))}else{Message::Created(id)},
++            Ok(id)=>if let Some(name)=&creation_group {Message::GroupResult(serde_json::json!({"ok":true,"session":name,"name":terminal_name,"terminal_id":id,"persistent":true}))}else{Message::Created(id)},
 +            Err(error)=> {
 +                let _=tokio::time::timeout(std::time::Duration::from_secs(5),cleanup.finish()).await;
 +                Message::Failure(error)
 +            },
 +        };
++        drop(opening_guard);
 +        return write(&mut socket,&response).await;
 +    }
++    drop(opening_guard);
 +    let (mut r, mut w) = tokio::io::split(socket);
      let result=async{
 -        write(&mut socket,&Message::Ready(id)).await?;
@@ -6779,7 +7077,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..941489435147bf255918e41c608f6537
          let _reader=super::Abort(tokio::spawn(async move{loop{
              let message=read(&mut r).await;let failed=message.is_err();
              if tx.send(message).await.is_err() || failed{break}
-@@ -63,6 +643,7 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
+@@ -63,6 +673,7 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
                  Message::Input(b)=>t.write(id,&b).await?,Message::Resize(c,r)=>t.resize(id,c,r).await?,Message::Close=>break,
                  _=>return Err("Invalid local terminal command".into()),
              },
@@ -6787,7 +7085,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..941489435147bf255918e41c608f6537
              e=output.recv()=>match e{
                  Ok(Event::Output{session,data})if session==id=>write(&mut w,&Message::Output(data)).await?,
                  Ok(Event::Exit{session,code})if session==id=>{write(&mut w,&Message::Exit(code)).await?;break},
-@@ -71,82 +652,1300 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
+@@ -71,82 +682,1344 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
              },
          }}Ok(())
      }.await;
@@ -6934,12 +7232,15 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..941489435147bf255918e41c608f6537
 +    result.map(|_| ())
 +}
 +
-+pub async fn group_client(path: &Path, group: &str, terminal: u32) -> Result<(), String> {
-+    client_group_inner(path,Some(terminal),None,Some(group.to_owned())).await.map(|_|())
++pub async fn group_client(path: &Path, group: &str, terminal: &str) -> Result<(), String> {
++    // Numeric selectors retain the original IPC for older running brokers.
++    let numeric=terminal.parse::<u32>().ok().filter(|id|*id!=0);
++    let named=numeric.is_none().then(||terminal.to_owned());
++    client_group_inner(path,numeric,None,Some(group.to_owned()),named).await.map(|_|())
 +}
 +
 +async fn client_inner(path: &Path, session: Option<u32>, ssh: Option<ssh::Session>) -> Result<Option<serde_json::Value>, String> {
-+    client_group_inner(path,session,ssh,None).await
++    client_group_inner(path,session,ssh,None,None).await
 +}
 +
 +async fn client_group_inner(
@@ -6947,13 +7248,16 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..941489435147bf255918e41c608f6537
 +    session: Option<u32>,
 +    ssh: Option<ssh::Session>,
 +    group: Option<String>,
++    selector: Option<String>,
 +) -> Result<Option<serde_json::Value>, String> {
 +    let mut socket = UnixStream::connect(path)
 +        .await
 +        .map_err(|_| "Terminal list is no longer available")?;
 +    let (c, r) = cli::size();
-+    let request=if let Some(name)=group {Message::AttachTerminal{name,terminal_id:session.ok_or("缺少终端编号 / Missing terminal id")?,cols:c,rows:r}}
-+        else{Message::Open{session,cols:c,rows:r}};
++    let request=if let Some(name)=group {
++        if let Some(terminal)=selector {Message::AttachNamedTerminal{name,terminal,cols:c,rows:r}}
++        else{Message::AttachTerminal{name,terminal_id:session.ok_or("缺少终端编号 / Missing terminal id")?,cols:c,rows:r}}
++    }else{Message::Open{session,cols:c,rows:r}};
 +    write(&mut socket,&request).await?;
 +    let (id, scoped, owned) = match read(&mut socket).await? {
 +        Message::Ready(id) => (id, false, None),
@@ -7142,8 +7446,19 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..941489435147bf255918e41c608f6537
 +            let _relay = super::super::Abort(tokio::spawn(async move {
 +                while let Some(e) = events.recv().await {
 +                    let _ = sender.send(e);
-+                }
-+            }));
+                 }
+             }));
+-            let opening=Arc::new(Mutex::new(()));let active:Sessions=Default::default();let mut clients=Vec::new();let mut tasks=Vec::new();
+-            for _ in 0..2{
+-                let(mut client,server)=tokio::io::duplex(4096);
+-                let(t,opening,active,events)=(t.clone(),opening.clone(),active.clone(),output.subscribe());
+-                tasks.push(tokio::spawn(serve(server,t,opening,active,events)));
+-                write(&mut client,&Message::Open{session:None,cols:80,rows:24}).await.unwrap();
+-                let Message::Ready(id)=read(&mut client).await.unwrap()else{panic!()};clients.push((client,id));
+-            }
+-            let(mut first,id)=clients.remove(0);write(&mut first,&Message::Close).await.unwrap();
+-            assert_eq!(closes.recv().await.unwrap(),id);tasks.remove(0).await.unwrap().unwrap();
+-            let(mut second,id)=clients.remove(0);
 +            let (closed, mut closes) = mpsc::channel(8);
 +            let _host = super::super::Abort(tokio::spawn(async move {
 +                let mut next = 40;
@@ -7163,19 +7478,8 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..941489435147bf255918e41c608f6537
 +                        _ => panic!("Unexpected remote request"),
 +                    };
 +                    input.send((BINARY, reply)).await.unwrap();
-                 }
-             }));
--            let opening=Arc::new(Mutex::new(()));let active:Sessions=Default::default();let mut clients=Vec::new();let mut tasks=Vec::new();
--            for _ in 0..2{
--                let(mut client,server)=tokio::io::duplex(4096);
--                let(t,opening,active,events)=(t.clone(),opening.clone(),active.clone(),output.subscribe());
--                tasks.push(tokio::spawn(serve(server,t,opening,active,events)));
--                write(&mut client,&Message::Open{session:None,cols:80,rows:24}).await.unwrap();
--                let Message::Ready(id)=read(&mut client).await.unwrap()else{panic!()};clients.push((client,id));
--            }
--            let(mut first,id)=clients.remove(0);write(&mut first,&Message::Close).await.unwrap();
--            assert_eq!(closes.recv().await.unwrap(),id);tasks.remove(0).await.unwrap().unwrap();
--            let(mut second,id)=clients.remove(0);
++                }
++            }));
 +            let opening = Arc::new(Mutex::new(()));
 +            let active: Sessions = Default::default();
 +            let mut clients = Vec::new();
@@ -7631,7 +7935,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..941489435147bf255918e41c608f6537
 +            }
 +            assert!(fixture.trace.lock().unwrap().is_empty(),"group creation must not create a shell");
 +            for (name,expected) in [("dev",9),("dev",10),("build",11),("build",12)] {
-+                let (_,task,reply)=fixture.exchange(Message::Group(Group::TerminalNew{name:name.into()})).await;
++                let (_,task,reply)=fixture.exchange(Message::Group(Group::TerminalNew{name:name.into(),terminal_name:None})).await;
 +                assert!(matches!(reply,Message::GroupResult(value) if value["terminal_id"]==expected));
 +                task.await.unwrap().unwrap();
 +            }
@@ -7687,11 +7991,49 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..941489435147bf255918e41c608f6537
 +        }).await.unwrap();
 +    }
 +
++    /// Concurrent requests for the same label allocate one shell. Resolution
++    /// and closure by a repeated label in another session stay within scope.
++    #[tokio::test]
++    async fn named_terminals_are_unique_and_attach_close_in_the_selected_group() {
++        tokio::time::timeout(std::time::Duration::from_secs(4),async {
++            use super::super::groups::Request as Group;
++            let fixture=ScopedFixture::tagged();
++            fixture.registry.groups.create("dev").unwrap();fixture.registry.groups.create("build").unwrap();
++            let request=||Message::Group(Group::TerminalNew{name:"dev".into(),terminal_name:Some("api".into())});
++            let (first,second)=tokio::join!(fixture.exchange(request()),fixture.exchange(request()));
++            let mut successes=0;
++            for (_,task,reply) in [first,second] {
++                match reply {
++                    Message::GroupResult(value)=>{assert_eq!(value["name"],"api");successes+=1;task.await.unwrap().unwrap();},
++                    Message::Failure(_)=>{task.await.unwrap().unwrap_err();},
++                    _=>panic!("unexpected creation response"),
++                }
++            }
++            assert_eq!(successes,1);
++            assert_eq!(fixture.trace.lock().unwrap().iter().filter(|(kind,_)|*kind==super::super::terminal::OPEN).count(),1);
++            let (_,task,reply)=fixture.exchange(Message::Group(Group::TerminalNew{name:"build".into(),terminal_name:Some("api".into())})).await;
++            assert!(matches!(reply,Message::GroupResult(value) if value["terminal_id"]==10));task.await.unwrap().unwrap();
++            let (mut dev,dev_task,reply)=fixture.exchange(Message::AttachNamedTerminal{name:"dev".into(),terminal:"api".into(),cols:80,rows:24}).await;
++            assert!(matches!(reply,Message::ReadyScoped{session:9,owned:None}));
++            let (mut build,build_task,reply)=fixture.exchange(Message::AttachNamedTerminal{name:"build".into(),terminal:"api".into(),cols:80,rows:24}).await;
++            assert!(matches!(reply,Message::ReadyScoped{session:10,owned:None}));
++            let (_,task,reply)=fixture.exchange(Message::Group(Group::TerminalCloseSelected{name:"dev".into(),terminals:vec!["api".into()]})).await;
++            assert!(matches!(reply,Message::GroupResult(value) if value["closed"]==serde_json::json!([9])));task.await.unwrap().unwrap();
++            assert!(matches!(read(&mut dev).await.unwrap(),Message::Exit(0)));
++            assert!(matches!(read(&mut dev).await.unwrap(),Message::Closed));dev_task.await.unwrap().unwrap();
++            write(&mut build,&Message::Input(vec![0,255])).await.unwrap();
++            assert!(matches!(read(&mut build).await.unwrap(),Message::Output(bytes) if bytes==[0,255]));
++            write(&mut build,&Message::Close).await.unwrap();
++            assert!(matches!(read(&mut build).await.unwrap(),Message::Closed));build_task.await.unwrap().unwrap();
++            assert_eq!(*fixture.remote.lock().unwrap(),std::collections::BTreeSet::from([7,10]));
++        }).await.unwrap();
++    }
++
 +    /// An unknown session must fail before OPEN, leaving unrelated terminals.
 +    #[tokio::test]
 +    async fn grouped_terminal_creation_requires_an_existing_session() {
 +        let fixture=ScopedFixture::tagged();
-+        let (_,task,reply)=fixture.exchange(Message::Group(super::super::groups::Request::TerminalNew{name:"missing".into()})).await;
++        let (_,task,reply)=fixture.exchange(Message::Group(super::super::groups::Request::TerminalNew{name:"missing".into(),terminal_name:None})).await;
 +        assert!(matches!(reply,Message::Failure(_)));task.await.unwrap().unwrap_err();
 +        assert!(fixture.trace.lock().unwrap().is_empty());
 +    }
@@ -8561,7 +8903,7 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..4b87ed017ae3705880aa9a31484b9573
 +    server.await.unwrap();
 +}
 diff --git a/src/viewer_main.rs b/src/viewer_main.rs
-index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..286715edf610d28517f16c5b41df3a82e875dbd1 100644
+index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..9d8352e6e2de437701ba4c9f85169fafc630349a 100644
 --- a/src/viewer_main.rs
 +++ b/src/viewer_main.rs
 @@ -2,6 +2,8 @@
@@ -8692,7 +9034,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..286715edf610d28517f16c5b41df3a82
          Some("devices-shape") if args.len()==2=> {
              let method=match args[1].as_str(){"GET"=>reqwest::Method::GET,"POST"=>reqwest::Method::POST,_=>return Err("Device list method must be GET or POST".into())};
              println!("{}",api()?.devices_shape(method).await.map_err(|e|e.to_string())?);
-@@ -63,11 +150,22 @@ async fn run(args:&[String])->Result<(),String> {
+@@ -63,11 +150,21 @@ async fn run(args:&[String])->Result<(),String> {
          }
          Some("power")=>power_command(args).await,
          Some("type")=>type_command(args).await,
@@ -8704,8 +9046,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..286715edf610d28517f16c5b41df3a82
 +            viewer::tools::terminal_ipc::ssh_client(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),&args[3],args.len()==5).await
 +        },
 +        Some("terminal-group-local") if args.len()==4=>{
-+            let id=args[3].parse::<u32>().ok().filter(|id|*id!=0).ok_or("Invalid terminal id")?;
-+            viewer::tools::terminal_ipc::group_client(std::path::Path::new(&args[1]),&args[2],id).await
++            viewer::tools::terminal_ipc::group_client(std::path::Path::new(&args[1]),&args[2],&args[3]).await
 +        },
          Some("terminal-local") if args.len()==2 || args.len()==3=>{
              let session=if args.len()==3{Some(args[2].parse::<u32>().ok().filter(|n|*n!=0).ok_or("Invalid terminal session id")?)}else{None};
@@ -8716,7 +9057,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..286715edf610d28517f16c5b41df3a82
          Some("assist") if args.len()==2=> {
              let code=viewer::assist::read_code(std::io::stdin().lock())?;
              desktop_command(&["connect".into(),args[1].clone(),"false".into(),"-".into(),"echo".into(),"legacy".into()],Some(code)).await.map_err(|e|crate::tr!("协助连接失败：{e}","Assistance connection failed: {e}"))
-@@ -218,7 +316,7 @@ mod cli_tests {
+@@ -218,7 +315,7 @@ mod cli_tests {
      use super::*;
      #[tokio::test]
      async fn invalid_commands_never_fall_through_to_login_or_host_service() {
@@ -8725,7 +9066,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..286715edf610d28517f16c5b41df3a82
              assert!(run(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).await.is_err());
          }
      }
-@@ -256,9 +354,33 @@ mod cli_tests {
+@@ -256,9 +353,33 @@ mod cli_tests {
      }
  }
  
@@ -8760,7 +9101,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..286715edf610d28517f16c5b41df3a82
      #[cfg(not(uu_gtk))] if args[0].ends_with("-ui"){return Err("Tool windows require the GTK build".into())}
      let ports=if args[0]=="portmap"{Some((args[2].parse::<u16>().map_err(|_|"Invalid local port")?,args[4].parse::<u16>().map_err(|_|"Invalid target port")?))}else{None};
      if ports.is_some_and(|(_,port)|port==0) || (args[0]=="portmap" && args[3].trim().is_empty()){return Err("Invalid forwarding target".into())}
-@@ -266,27 +388,98 @@ async fn tool_command(args:&[String])->Result<(),String>{
+@@ -266,27 +387,98 @@ async fn tool_command(args:&[String])->Result<(),String>{
      shape.capture_type=capture;shape.feature_flag.clear();
      if capture!=5{shape.decoders.clear();shape.display_modes.clear();shape.displays.clear();shape.codecs.clear();}
      let creds=credentials()?;let api=Api::new(auth::UUAuthClient::new(creds.clone()),auth::BASE_URL);

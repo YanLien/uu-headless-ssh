@@ -8,9 +8,9 @@
 uu devices                              # 获取设备 ID
 uu connect windows                      # 建立连接，不创建 PowerShell
 uu session new windows dev              # 新建一个 session
-uu terminal new windows dev             # 在 dev 中创建终端，返回终端 ID
-uu terminal new windows dev             # 再创建一个独立终端
-uu terminal attach windows dev TERMINAL_ID
+uu terminal new windows dev api         # 创建名为 api 的终端
+uu terminal new windows dev logs        # 创建另一个终端
+uu terminal attach windows dev api      # 按名称准确接入
 ```
 
 示例中的 `windows` 是目标别名，也可替换为 UU 设备 ID。
@@ -159,20 +159,26 @@ Linux 必须运行支持 UU 终端协议的被控端并在账号中可见。只�
 uu connect windows
 uu session new windows dev
 uu session new windows build
-uu terminal new windows dev             # 第一个 PowerShell，返回 ID
-uu terminal new windows dev             # 第二个 PowerShell，返回另一个 ID
-uu terminal new windows build           # build 里的独立终端
+uu terminal new windows dev api         # dev/api，独立的 PowerShell
+uu terminal new windows dev logs        # dev/logs
+uu terminal new windows build api       # build/api，与 dev/api 不同
 uu sessions windows                     # 列出 dev / build 及各自的终端数
 uu terminal list windows dev            # 只看 dev 的终端
-uu terminal attach windows dev TERMINAL_ID
-uu terminal close windows dev TERMINAL_ID  # 只结束指定终端
+uu terminal attach windows dev api       # 也可把 api 换成数字终端 ID
+uu terminal close windows dev logs  # 只结束指定终端
 uu session close windows dev            # 结束 dev 及其全部终端，保留 build
 uu disconnect windows                   # 关闭空闲连接，保留其他 session 和终端
 ```
 
 分组由当前控制端保存，按目标、账号和控制端身份隔离，断开连接或重启后台不会丢失。它们不会自动同步到另一台控制端；UU App 本身仍显示各个真实终端。工具不会把已有的、未分组终端自动归入某个 session。
 
-`terminal new` 创建的是保留终端，默认输出稳定终端 ID；`--json` 包含 `terminal_id` 和 session 名称。`terminal attach` 接入已有终端，按 **Ctrl+]** 或关闭本地窗口只分离，远端程序继续运行；在远端输入 `exit` 会结束该 Shell。单独关闭终端不会删除所属 session。
+定位方式固定为 **目标 / session 名称 / terminal 名称或数字 ID**，例如 `windows / dev / api`。`terminal list` 同时显示 `NAME` 与 `TERMINAL ID`；`dev/api` 和 `build/api` 可以同时存在，同一 session 内名称必须唯一。终端名称不能是纯数字，数字选择器始终表示 ID。
+
+`terminal new windows dev api` 创建保留终端，并显示名称、ID 和完整的 `uu terminal attach windows dev api` 命令。只新建，不自动进入；`terminal attach` 才是接入操作。省略名字会分配 `terminal-数字ID` 形式的名称，原有数字 ID 标准输出保持兼容，名称和接入提示写到标准错误；脚本推荐 `--json`，结果包含 `session`、`name`、`terminal_id`。
+
+已有旧终端不必删除重建：第一次由新后台读取旧记录时，补上自动名称并保留原 ID 和创建时间。数字 ID 的接入与关闭方式继续支持。名称仍保存在当前控制端的分组元数据中，不会重命名 UU App 的原生终端。
+
+按 **Ctrl+]** 或关闭本地窗口只分离，远端程序继续运行；Shell 内输入 `exit` 会结束该终端。单独关闭终端不会删除所属 session。
 
 `session close` 只处理该组登记的终端：核对远端 ID 和创建时间后逐个关闭，已消失或编号被复用的记录只解除关联，不结束替代进程。关闭组内正在接入的终端会让对应本地客户端退出，其他组的客户端继续工作。中途失败保留未完成的分组记录，可以核对后重试。
 

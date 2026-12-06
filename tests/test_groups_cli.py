@@ -66,7 +66,7 @@ class GroupRemote(Remote):
                         write_frame(connection, {'Pong': 1})
                     elif first == 'Features':
                         write_frame(connection, {'Capabilities': {'session_groups': self.supported,
-                                                                  'connection_session': self.supported}})
+                                                                  'connection_session': self.supported, 'terminal_names': getattr(self, 'names_supported', False)}})
                     elif first == 'Connect':
                         write_frame(connection, 'Connected')
                     elif isinstance(first, dict) and 'Group' in first:
@@ -74,6 +74,9 @@ class GroupRemote(Remote):
                         result = self.reply(first['Group'])
                         write_frame(connection, {'GroupResult': result} if result is not None
                                     else {'Failure': 'Terminal does not belong to this session'})
+                    elif isinstance(first, dict) and 'AttachNamedTerminal' in first:
+                        self.attachment = first['AttachNamedTerminal']
+                        write_frame(connection, {'Failure': 'fixture rejects before attachment'})
                     elif isinstance(first, dict) and 'AttachTerminal' in first:
                         self.attachment = first['AttachTerminal']
                         write_frame(connection, {'Failure': 'fixture rejects before attachment'})

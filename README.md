@@ -238,7 +238,7 @@ python3 -m unittest discover -s tests -v
 
 ```sh
 cd .build/upstream
-TMPDIR=/private/tmp cargo test --locked --features native-viewer --bin uuremote-viewer -- --test-threads=1
+TMPDIR=/private/tmp cargo test --locked --features headless-tools --bin uuremote-viewer -- --test-threads=1
 ```
 
 `config.json`、构建目录和二进制均不提交。第三方协议兼容实现，与网易无关联；未来 UU 更新可能需要适配。非交互执行通过 `uu exec` 提供；当前没有发布通用 TCP 隧道或 VPN。

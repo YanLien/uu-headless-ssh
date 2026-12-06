@@ -5133,7 +5133,7 @@ index 0000000000000000000000000000000000000000..68885f073c27ecd0e006fb77ff92981b
 +    }
 +}
 diff --git a/src/viewer/tools/terminal.rs b/src/viewer/tools/terminal.rs
-index 6af986b358655efbf69a2945fba7c6f5374418ee..9ea9b3570eec4e47f672fd163ea215a5646ab194 100644
+index 6af986b358655efbf69a2945fba7c6f5374418ee..9fd482db4ce17a8b4e799f3d7a8efa800018b650 100644
 --- a/src/viewer/tools/terminal.rs
 +++ b/src/viewer/tools/terminal.rs
 @@ -5,6 +5,7 @@ use tokio::sync::oneshot;
@@ -5144,7 +5144,7 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..9ea9b3570eec4e47f672fd163ea215a5
  pub const LIST_REQ:u8=9;pub const LIST_RESP:u8=10;pub const KILL_REQ:u8=11;pub const KILL_RESP:u8=12;pub const OPEN_RESP:u8=13;
  pub struct Frame {pub kind:u8,pub session:u32,pub payload:Vec<u8>}
  pub fn encode(kind:u8,session:u32,payload:&[u8])->Vec<u8>{
-@@ -56,7 +57,15 @@ impl Terminal {
+@@ -56,11 +57,19 @@ impl Terminal {
                          EXIT=>Some(Event::Exit{session:f.session,code:serde_json::from_slice::<Value>(&f.payload).ok().and_then(|v|v["exit_code"].as_i64()).unwrap_or(-1)}),
                          ERROR=>Some(Event::Error{session:f.session}),_=>None,
                      };
@@ -5161,7 +5161,12 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..9ea9b3570eec4e47f672fd163ea215a5
                      let key=if f.kind==OPEN_RESP {(OPEN_RESP,0)}else{(f.kind,f.session as u64)};
                      let payload=if f.kind==OPEN_RESP {
                          // Our host puts the new session in the frame header; the official Windows host answers with header 0,
-@@ -109,7 +118,7 @@ impl Terminal {
+-                        // so only a nonzero header overrides the JSON body.
++                        // for our legacy OPEN(0), so only a nonzero header overrides the JSON body.
+                         serde_json::from_slice::<Value>(&f.payload).ok().filter(Value::is_object).map(|mut v|{if f.session!=0{v["session_id"]=json!(f.session);}v.to_string().into_bytes()}).unwrap_or(f.payload)
+                     }else{f.payload};
+                     if let Some(t)=p.lock().unwrap().remove(&key){let _=t.send(Ok(payload));}
+@@ -109,21 +118,35 @@ impl Terminal {
      async fn open_session(&self,id:u32,cols:u16,rows:u16)->Result<u32,String>{
          // Host TerminalConn handles OPEN(nonzero) as reattachment. The official Windows host rejects an OPEN
          // without "option" ("terminal open: missing 'option' field", kError 1004); "none" is its plain mode.
@@ -5170,7 +5175,14 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..9ea9b3570eec4e47f672fd163ea215a5
          let v:Value=serde_json::from_slice(&b).map_err(|_|"Invalid terminal open response")?;
          if v["code"].as_i64()!=Some(0){return Err("Terminal open rejected".into())}
          let id=v["session_id"].as_u64().or_else(||v["session_id"].as_str().and_then(|s|s.parse().ok())).and_then(|n|u32::try_from(n).ok()).filter(|n|*n!=0);
-@@ -121,9 +130,22 @@ impl Terminal {
+-        // The official Windows host answers {"code":0,"message"} with header 0 and keeps one terminal per
+-        // connection addressed as session 0 (it then prints "[terminal] resumed existing session").
++        // This legacy client sends OPEN(0), and Windows replies with header 0 and no stable LIST id.
++        // Native probes also confirmed distinct positive stream tags can coexist on one peer. Such tags
++        // must be kept separate from stable LIST ids before enabling them in this client and cleanup.
+         if id.is_none(){log::info!("Terminal open response without a session id: keys={:?}; using session 0",v.as_object().map(|o|o.keys().collect::<Vec<_>>()));}
+         Ok(id.unwrap_or(0))
+     }
      pub async fn write(&self,id:u32,data:&[u8])->Result<(),String>{for b in data.chunks(16*1024){self.io.send(BINARY,encode(STDIN,id,b)).await?}Ok(())}
      pub async fn resize(&self,id:u32,cols:u16,rows:u16)->Result<(),String>{self.io.send(BINARY,encode(RESIZE,id,json!({"cols":cols.max(1),"rows":rows.max(1)}).to_string().as_bytes())).await}
      pub async fn close(&self,id:u32)->Result<(),String>{self.io.send(BINARY,encode(CLOSE,id,&[])).await}

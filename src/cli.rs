@@ -13,10 +13,10 @@ pub const HELP: &str = "uu — 通过 UU 连接远端终端 / Remote terminals o
   uu login                            本机首次登录 / Sign in on this controller\n\
   uu devices [--json]                 查看 UU 设备 / Discover UU devices\n\
   uu targets [--json]                 查看命名目标 / Show configured destinations\n\
-  uu connect [TARGET]                 连接目标终端 / Connect to a target\n\
-  uu sessions [TARGET]                查看远端会话 / List remote sessions\n\
-  uu attach TARGET SESSION            接入已有会话 / Attach to an existing session\n\
-  uu close TARGET SESSION...          结束指定会话 / End selected sessions\n\
+  uu connect [TARGET]                 连接并新建终端会话 / Connect and create a terminal session\n\
+  uu sessions [TARGET]                查看终端会话 / List terminal sessions\n\
+  uu attach TARGET SESSION            接回终端会话 / Attach to a terminal session\n\
+  uu close TARGET SESSION...          关闭终端会话 / Close terminal sessions\n\
   uu disconnect [TARGET]             关闭空闲共享连接 / Close an idle shared connection\n\
   uu cleanup [TARGET]                补清确认归属的残留会话 / Recover owned orphaned sessions\n\
   uu cleanup [TARGET] --list         离线查看清理记录 / Inspect local cleanup records\n\
@@ -27,7 +27,7 @@ pub const HELP: &str = "uu — 通过 UU 连接远端终端 / Remote terminals o
 TARGET 可以是配置别名或 UU 设备 ID；省略时使用默认目标。\n\
 TARGET is a configured alias or UU device ID; omitted targets use the default.\n\
 全局选项 / Global options: --config PATH, --help, --version\n\
-Ctrl+] 断开并等待本次会话清理 / Disconnect and wait for session cleanup.";
+Ctrl+] 退出当前终端客户端，按会话归属清理 / Leave the terminal client; cleanup follows session ownership.";
 
 #[derive(Debug, PartialEq)]
 pub enum Action {

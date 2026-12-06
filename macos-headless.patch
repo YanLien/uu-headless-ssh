@@ -2481,7 +2481,7 @@ index 0000000000000000000000000000000000000000..c163942ebb114b71c5f4dd493d03e8a4
 +}
 diff --git a/src/viewer/tools/file_ipc.rs b/src/viewer/tools/file_ipc.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4c32f2a8615b7dff24b77129840060181b5271fd
+index 0000000000000000000000000000000000000000..323bc4dd15d71ed8f6e10a1da4631415eaaf6220
 --- /dev/null
 +++ b/src/viewer/tools/file_ipc.rs
 @@ -0,0 +1,378 @@
@@ -2638,7 +2638,7 @@ index 0000000000000000000000000000000000000000..4c32f2a8615b7dff24b7712984006018
 +        let Ok(slot) = self.gate.clone().try_lock_owned() else {
 +            let _ = terminal_ipc::write(
 +                &mut socket,
-+                &Message::FileDone(Outcome::failure("文件通道正忙 / File channel is busy")),
++                &Message::FileDone(Outcome::failure("文件传输正忙 / A file transfer is already running")),
 +            )
 +            .await;
 +            return;
@@ -5196,7 +5196,7 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..9ea9b3570eec4e47f672fd163ea215a5
  }
  
 diff --git a/src/viewer/tools/terminal_ipc.rs b/src/viewer/tools/terminal_ipc.rs
-index addf567fdd4aa99a4992025e14d3016222a0be34..6504f8a7fb4e13baf132b5e4c75ea94ebd4f90d0 100644
+index addf567fdd4aa99a4992025e14d3016222a0be34..84a1af413af8233c0aa43c1efa794bd59b4e2999 100644
 --- a/src/viewer/tools/terminal_ipc.rs
 +++ b/src/viewer/tools/terminal_ipc.rs
 @@ -1,59 +1,520 @@
@@ -5704,7 +5704,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..6504f8a7fb4e13baf132b5e4c75ea94e
 +            return Err("Terminal session already attached locally or invalid".to_owned())
 +        }
 +        if registry.is_some() && active.lock().unwrap().contains(&0) {
-+            return Err("This host uses legacy session addressing; another terminal cannot be opened safely".into())
++            return Err("该目标的终端帧地址为 0，暂不支持此连接上并发终端会话 / This target uses terminal frame address 0; concurrent terminal sessions on this connection are not yet supported".into())
 +        }
 +        if let Some(registry)=&registry {
 +            if session.is_none() {

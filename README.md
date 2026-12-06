@@ -11,6 +11,8 @@ uu targets                 # 查看配置好的目标
 uu connect office          # 用目标别名连接
 ```
 
+统一说法：**目标**是设备，**连接**负责到达该设备，**终端会话**是在设备上运行的 PowerShell / Shell。**传输通道**由后台管理，不作为用户操作对象。详细定义见 [设计文档的统一术语](DESIGN.md#统一术语)。
+
 完整设计见 [DESIGN.md](DESIGN.md)。
 
 ## 安装与设备发现
@@ -80,7 +82,7 @@ uu put linux ./archive.tar /home/user/archive.tar
 
 已有目标拒绝覆盖。下载在同目录的私有暂存位置接收，完成后独占发布；其他进程在传输期间新建的目标文件也会保留。上传先查询远端目录，发现同名文件即拒绝；远端协议缺少原子独占创建，因此远端的同时写入仍存在竞态。
 
-SIGINT / SIGTERM / SIGHUP 或超时会取消所属传输并等待清理确认，退出码分别为 130 / 124。JSON 包含 `ok`、`cancelled`、`timed_out`、`cleanup_confirmed`、`entries` 和 `error`。取消未获确认时退出 1，文件通道停止接受新任务，需结束空闲连接后重连。每个连接串行处理文件任务，另一个文件任务立即收到忙碌提示；终端可以同时使用。
+SIGINT / SIGTERM / SIGHUP 或超时会取消所属传输并等待清理确认，退出码分别为 130 / 124。JSON 包含 `ok`、`cancelled`、`timed_out`、`cleanup_confirmed`、`entries` 和 `error`。取消未获确认时退出 1，文件传输停止接受新任务，需结束空闲连接后重连。每个连接串行处理文件任务，另一个文件任务立即收到忙碌提示；终端可以同时使用。
 
 ## 本机连接状态
 
@@ -91,7 +93,7 @@ uu connections --json
 
 `status` 返回指定目标使用的本机连接快照，`connections` 枚举本用户的后台。两者不读取登录、不加入信令房间、不新建 Shell，不创建运行目录或锁文件，也不会通过持续轮询延长空闲连接寿命。
 
-快照包含 `state`、`uptime_seconds`、`local_clients`、`terminal_sessions`、`cleanup_records`、`orphan_records` 与文件通道的 `busy` / `usable`。会话只显示编号、归属及是否正在清理，不包含命令、输出或登录信息。`local_clients` 是当时的本地请求数，不是远端官方客户端清单。
+快照包含 `state`、`uptime_seconds`、`local_clients`、`terminal_sessions`、`cleanup_records`、`orphan_records` 与文件传输的 `busy` / `usable`。会话只显示编号、归属及是否正在清理，不包含命令、输出或登录信息。`local_clients` 是当时使用后台的本地请求数，不能当作终端会话数量。`terminal_sessions` 是本后台登记的终端会话与清理状态；`uu sessions` 则查询目标的会话清单。诊断字段 `wire_session_id` 是终端数据包的内部地址，用户操作会话应使用清单中的 `session_id`。
 
 `stopped` 表示未发现可用后台，`starting_or_closing` 表示设备锁占用但 socket 尚不可用，`running_status_unavailable` 表示后台仍持锁但无法取得兼容快照。遗留 socket 单独标记 `stale_socket`，查询不删除它。旧后台不支持新操作时会在创建任务前拒绝，提示先结束本地任务并断开空闲连接。
 
@@ -147,7 +149,9 @@ Linux 必须运行支持 UU 终端协议的被控端并在账号中可见。只�
 
 ## 多终端与会话清理
 
-在多个 Ghostty 窗口运行相同的 `uu connect TARGET`，各自拥有独立终端，共享同一条 UU 连接。
+设计上，同一目标复用一条逻辑 UU 连接，多个终端会话各自运行独立的 Shell 主进程及子进程。传输通道与终端会话数量不要求一一对应。
+
+当前实测的 Windows 被控端在终端数据包中使用内部地址 `0`，程序暂时拒绝同时打开第二个活跃终端会话，避免输入输出混流。会话清单中的 `session_id` 仍是独立的正值；Windows 并发多会话还需要继续适配。支持独立传输地址的被控端可在多个 Ghostty 窗口并发接入会话。
 
 ```sh
 uu sessions office                   # 查看现有会话，不新建 Shell
@@ -192,7 +196,7 @@ uu check linux
 
 检查输出 JSON，查询所选 UU 设备的终端服务与会话清单，不创建远端 Shell，`kind` 为 `terminal-service`。
 
-同一设备支持多个本地窗口。同一登录身份的不同 UU 设备并发仍可能互相释放信令连接，因此程序会阻止竞争后台启动。macOS 上官方 UU 已有远控或无法确认其连接状态时，不会另启后台。Linux 上发现同用户的其他 `uuremote-server` / `uuremote-viewer` 进程时拒绝新建后台，避免复用其登录身份造成冲突；同一设备的现有共享后台可以继续复用。设备发现命令仍可独立查询。
+同一设备的本地客户端共享连接，终端会话的并发能力取决于被控端地址适配。同一登录身份的不同 UU 设备并发仍可能互相释放信令连接，因此程序会阻止竞争后台启动。macOS 上官方 UU 已有远控或无法确认其连接状态时，不会另启后台。Linux 上发现同用户的其他 `uuremote-server` / `uuremote-viewer` 进程时拒绝新建后台，避免复用其登录身份造成冲突；同一设备的现有共享后台可以继续复用。设备发现命令仍可独立查询。
 
 ## 实现与验证
 

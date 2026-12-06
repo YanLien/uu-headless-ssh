@@ -6,45 +6,42 @@
 
 ## 统一术语
 
-用户侧固定使用三个业务对象：**目标、连接、终端会话**。下文的“会话”均为“终端会话”的简称；“传输通道”仅表示内部数据传输机制，不作为用户创建、接入或关闭的对象。
+业务模型固定为 **目标 → 连接 → 多个 session → 每个 session 下多个终端**。会话（session）和终端分别管理，不再把一个 Shell 称为 session。
 
-| 名称 | 固定含义 | 标识与生命周期 |
+| 对象 | 含义 | 标识与生命周期 |
 | --- | --- | --- |
-| 目标 Target | 用户希望访问的 UU 设备 | 设备自身的 `device_id`，可以保存本地别名 |
-| 连接 Connection | 本机到同一目标的一条逻辑 UU 连接，由共享后台维护 | 按需建立、复用、空闲退出或主动断开 |
-| 终端会话 Terminal Session | 目标设备上的一个独立终端运行环境，通常包含一个 Shell 主进程及其子进程 | 使用目标清单中的 `session_id`；新建、接回、分离或关闭 |
-| 传输通道 Transport Channel（内部） | 连接内部承载控制消息、终端字节或文件数据的传输机制 | 由后台管理，与终端会话数量不要求一一对应 |
+| 目标 Target | 希望访问的 UU 设备 | 设备自身的 `device_id`，可配置别名 |
+| 连接 Connection | 本机到目标的逻辑 UU 通路 | 建立、复用、断开；同一目标共享后台 |
+| 会话 Session | 有名称的终端分组，一条连接下可管理多个 | 名称及持久 UUID；新建、列出、关闭 |
+| 终端 Terminal | 实际运行的独立 PowerShell / Shell 环境及其子进程 | 远端稳定 `terminal_id`；新建、接入、分离、结束 |
+| 传输通道 | 内部协议承载机制 | 后台维护，不作为用户创建对象 |
 
-例如，多个 Windows 终端会话可以分别运行独立的 PowerShell，保留各自的工作目录、变量和输入输出。它们访问同一个目标，设备连接层数仍为本机 → UU → Windows。这里的“一条逻辑连接”不承诺底层只能有一个 socket 或 WebRTC peer。
+```mermaid
+flowchart LR
+    C[UU 连接] --> A[session: dev]
+    C --> B[session: build]
+    A --> A1[PowerShell 1]
+    A --> A2[PowerShell 2]
+    B --> B1[PowerShell 3]
+    B --> B2[PowerShell 4]
+```
 
-UU 设备 ID 来自账号设备列表。终端会话 ID 来自该设备的终端会话清单；二者不能互换。本地 Ghostty 窗口中的 `uu` 前台进程称为“本地客户端”，它负责接入终端会话，也不等同于传输通道。
-
-### 命令与对象对应
-
-| 操作 | 固定说法 | 作用 |
-| --- | --- | --- |
-| `connect TARGET` | 连接目标并请求新建终端会话 | 复用已有设备连接，进入远端 Shell |
-| `sessions TARGET` | 列出终端会话 | 查询目标的终端会话清单 |
-| `attach TARGET SESSION_ID` | 接回终端会话 | 接入原来的 Shell，保留原有环境 |
-| `close TARGET SESSION_ID` | 关闭终端会话 | 结束指定会话及其中的程序 |
-| `disconnect TARGET` | 断开设备连接 | 当前只允许关闭空闲连接，不等于关闭所有远端会话 |
-| `put` / `get` / `rm` | 文件操作或文件传输任务 | 复用设备连接，不创建 PowerShell 终端会话 |
-
-退出本地客户端与关闭终端会话分开描述。新建的默认临时会话在客户端退出时清理；`attach` 接回的已有会话在退出时分离并保留。后台连接在最后一个客户端离开后空闲退出。
-
-### 当前 Windows 多会话限制
-
-同一目标的多个独立终端会话复用信令连接和 WebRTC peer。新建请求选择未在远端清单和本地活跃终端中使用的正值传输编号，当前 peer 内不重复分配；OPEN 回复的帧头与 JSON 分开解码，传输编号不获得远端删除权限。会话归属始终通过 OPEN 前后的清单差异确认，持久记录只保存稳定 ID 与创建身份。旧被控端返回共享编号 `0` 时仍保留并发保护。
-
-活跃终端映射同时记录传输编号与稳定会话 ID，防止同一会话被两个本地客户端接入。已有会话的接回仍同时在帧头与 JSON 中传稳定 ID，以兼容现有 Mac/Linux 被控端；输入、输出和分离使用回复确认的传输编号。协议关系与验证范围见[多会话说明](docs/terminal-multiplexing.md)。
-
-`new` 显式创建保留会话，不要求本地 TTY；`connect` 创建临时会话并立即接入。两者都先登记清理意图并确认归属。显式创建在 DETACH 后再次查询会话仍存在，才解除自动清理责任并回复稳定 ID；中途失败仍由所属清理句柄处理。`attach` 不获得删除责任；`close` 按稳定 ID 结束指定会话。成功保留的会话不会被后台空闲退出或后续崩溃恢复自动删除。
-
-`session_id` 用于用户选择与关闭终端会话。诊断中保留的历史字段名 `wire_session_id` 表示终端帧的内部地址，只用于排查传输绑定；不能把它当作 `session_id` 传给 `attach` / `close`。后续多会话实现必须明确维护会话与传输承载的映射，不能直接假设两个编号相等。
+session 分组在当前控制端持久保存，按目标、账号和控制端身份隔离。UU 原生 TERM 协议中的 `session_id` 对应本模型的一个终端；本工具的命名分组不会自动同步到其他控制端，也不会改变 UU App 的原生对象。已有未分组终端保持原状，不自动获得分组归属或删除权限。
 
 ## 公共接口
 
 ```text
+uu connect [TARGET] [--json]
+uu disconnect [TARGET]
+uu connections [--json]
+uu session new TARGET NAME [--json]
+uu session list [TARGET] [--json]
+uu sessions [TARGET] [--json]
+uu session close TARGET NAME [--json]
+uu terminal new TARGET SESSION [--json]
+uu terminal list TARGET SESSION [--json]
+uu terminal attach TARGET SESSION TERMINAL_ID
+uu terminal close TARGET SESSION TERMINAL_ID... [--json]
 uu exec [TARGET] [OPTIONS] -- PROGRAM [ARGS...]
 uu ls TARGET REMOTE [--json]
 uu put TARGET LOCAL REMOTE [--json]
@@ -52,30 +49,37 @@ uu get TARGET REMOTE LOCAL [--json]
 uu rm TARGET REMOTE [--json]
 uu devices [--json]
 uu targets [--json]
-uu connect [TARGET]
-uu sessions [TARGET] [--json]
-uu attach TARGET SESSION
-uu close TARGET SESSION...
-uu disconnect [TARGET]
 uu cleanup [TARGET] [--json]
 uu cleanup [TARGET] --list [--json]
 uu cleanup TARGET --forget RECORD_ID
 uu status [TARGET] [--json]
-uu connections [--json]
 uu check [TARGET]
 ```
 
-- `devices` 只读查询账号设备及在线状态，不加入信令房间、不启动终端。输出仅含显式允许的身份、名称和状态字段。
-- `targets` 只读本地配置，显示目标、设备自身的 ID 与默认项。
-- `connect` 连接目标并请求新建终端会话；远端决定默认 Shell 是 PowerShell、bash、zsh 等。
-- `sessions` 建立或复用 UU 连接并查询会话，不额外创建远端 Shell。
-- `attach` 接入已有会话；退出只分离，保留原有任务。
-- `close` 明确结束指定会话及其中的程序。它只处理传入的会话 ID。
-- `disconnect` 只关闭已有的空闲共享连接。有客户端使用或正在握手、清理时拒绝执行。后台不存在时直接返回，不为了断开而启动连接。
-- `cleanup` 核对持久记录，补清确认归属的残留会话；有本地客户端时拒绝运行。`--list` 离线读取记录，`--forget` 只忘记指定本地记录且要求后台停止。
-- `check` 输出 JSON，检查所选 UU 设备的终端服务与会话查询能力，不创建 Shell；`kind` 为 `terminal-service`。
+- `connect` 只建立或复用连接，并明确保持其空闲生命周期，不创建 Shell。隐式建立的连接仍在最后一个本地客户端离开约 10 秒后退出。
+- `session new` 仅创建空分组；`sessions` 是 `session list` 的短入口，返回名称、UUID、创建时间及登记终端数。
+- `terminal new` 在指定组中创建保留终端；先登记临时清理意图，确认远端稳定 ID 和原始创建时间，将其保存到分组后，才分离并解除自动清理责任。创建失败仍由外层归属句柄处理。
+- `terminal attach` 同时核对组成员资格、稳定 ID 和创建时间，拒绝跨组接入以及编号复用。离开本地客户端只分离，远端 Shell 继续运行。
+- `terminal close` 只结束指定组内的指定成员，保留组；`session close` 关闭该组全部成员，最后删除组。每个成员的关闭进度独立持久保存，失败或取消不抹去尚未完成的记录。
+- 关闭操作不会删除替代进程：远端记录缺失或创建时间变化时，只清除失效的关联。主动关闭成员会通知对应的本地客户端退出，其他组继续工作。
+- `disconnect` 只结束空闲通路，不删除保留分组或终端；活跃客户端、握手和清理期间拒绝执行。
+- `exec` 的临时执行终端不加入用户分组，完成后清理；文件操作也不创建用户终端。
+- `devices` 只读发现账号设备，`targets` 读取本地别名；`check` 检查原生终端服务，不创建 Shell。
+- `cleanup` 继续处理确认归属的临时终端残留，不批量删除用户保留的分组或终端。离线清理记录的检查和显式遗忘保持原有约束。
 
-无参数显示帮助。`uu connect` 省略目标时使用配置中的默认项。显式 UU ID 可在未配置别名时直接使用。所有命令支持指定 `--config PATH`；`UU_HEADLESS_CONFIG` 可以设置配置位置。
+旧平面 `new / attach / close / list / terminal` 入口保持兼容，操作原生未分组终端；旧 JSON 的 `session_id` 仍是远端终端 ID。新入口通过 `session_groups`、`connection_session` 能力协商拒绝旧后台，不强制替换活跃连接。
+
+### 持久分组与传输
+
+私有分组文档只记录组名、UUID、稳定终端 ID 和初始创建时间，不记录命令、输出或凭据。目录权限为 700、文件为 600，读取拒绝 symlink / 特殊文件、错误身份、格式错误和超限文档；写入使用随机暂存、同步和原子替换。单个 profile 最多 128 个分组、1024 个登记终端。
+
+session 名称可复用，但 UUID 不复用。远端 OPEN 期间组被关闭并以同名重建时，旧请求不能把终端写入新组。新建终端的成员关系在解除临时清理责任之前保存；崩溃后可能出现已结束的成员记录，列出时标记为 exited，后续显式关闭安全解除失效关联。
+
+同一目标的所有终端复用一个信令 WebSocket 和一个 WebRTC peer。新建终端选择随机正值起始传输编号并递增，排除远端已有 ID 与本地活跃编号；当前 peer 内不重复分配新建编号。清单差异确认终端归属，正值 OPEN 帧头本身没有删除权限。接回沿用兼容协议，输出、尺寸变化和分离按回复确认的传输编号处理。旧被控端共享编号 `0` 时仍保留并发保护。
+
+诊断中的历史字段 `wire_session_id` 仍表示内部传输编号，`terminal_sessions` 仍是旧 IPC 活跃终端字段；新增 `sessions` 表示命名分组，`explicit_connection` 表示显式保持连接。详细验证见[会话与终端说明](docs/terminal-multiplexing.md)。
+
+无参数显示帮助；省略目标使用默认配置。显式设备 ID、`--config PATH` 与 `UU_HEADLESS_CONFIG` 的选择行为不变。
 
 ## 直接目标
 
@@ -110,7 +114,7 @@ flowchart LR
 
 A、B 可以分别是 macOS、Windows 或 Linux；是否可用取决于两端是否实现对应能力。当前连接管理保护仍会阻止未经验证的跨设备并发。
 
-`uu` 是 `uu-headless` 的短入口。启动器完成目标解析后通过 `exec` 变为 Rust 终端客户端，不增加一层 PTY。共享后台和本地终端客户端由同一个协议二进制提供不同运行模式。
+`uu` 是 `uu-headless` 的短入口。终端接入命令完成目标解析后通过 `exec` 变为 Rust 终端客户端，不增加一层 PTY。共享后台和本地终端客户端由同一个协议二进制提供不同运行模式。
 
 登录来源由 `src/platform.rs` 选择：macOS 默认调用预编译 Swift 辅助程序，在内存中读取官方 App 登录并传给子进程；Linux 读取本机现有兼容客户端的私有登录文件，清除可覆盖账号的继承环境变量。`UU_HEADLESS_AUTH_CONFIG` 可以显式选择私有登录文件，文件校验失败时不会启动网络进程。两种方式均不通过本地终端 IPC 传递凭据，不写第二份令牌文件。Linux 的 `uu login` 在本人交互终端复用上游已验证的设备初始化和扫码确认流程；登录期间持有身份连接锁，保存采用私有随机暂存、同步与原子替换，保留原有设备身份。终端模式只使用名义屏幕元数据，不调用捕获模块，不导出登录码图片。
 
@@ -118,14 +122,14 @@ A、B 可以分别是 macOS、Windows 或 Linux；是否可用取决于两端是
 
 ## 连接共享与退出
 
-同一 UU 设备的别名和本地客户端复用一个连接后台。具备可区分终端传输地址的被控端可以并发接入多个终端会话；旧被控端的共享编号 `0` 兼容限制见上文。终端会话 ID 与内部传输地址分开维护。设备锁覆盖启动竞态；本机身份连接锁防止连接另一设备时复用相同身份新建竞争信令连接。旧后台没有账号锁时，也检查其仍存活的私有 socket。
+同一 UU 设备的别名和本地客户端复用一个连接后台。具备可区分终端传输地址的被控端可以并发接入多个终端；旧被控端的共享编号 `0` 兼容限制见上文。终端 ID 与内部传输地址分开维护。设备锁覆盖启动竞态；本机身份连接锁防止连接另一设备时复用相同身份新建竞争信令连接。旧后台没有账号锁时，也检查其仍存活的私有 socket。
 
 现阶段同一信令身份的跨设备并发没有安全共存保证，因此另一设备仍在使用时拒绝新建后台。macOS 查询官方 UU 连接状态，已有远控或无法确认状态时保守停止；Linux 通过 `/proc` 仅读取进程名与所有者，同用户的其他原生 UU 主机或控制端仍在运行时拒绝另启后台。后者是保守的进程检测，不等同于查询远控活跃状态。既有共享后台在检查前复用，不修改其他 App 或服务。
 
 - 本次新建的会话：退出、Ctrl+]、EOF 或终止信号触发清理，等待远端确认。
 - 已有会话：退出本地客户端时只发送分离；用户在远端输入 `exit` 或调用 `close` 则会结束它。
 - 归属不明：保留，不根据后续偶然出现的会话猜测归属。
-- 最后一个本地客户端离开：约 10 秒空闲后退出；可调用 `disconnect` 提前结束。
+- 最后一个本地客户端离开：隐式连接约 10 秒空闲后退出；显式 connect 保持连接，直到 disconnect 或传输失效。
 - 主动断开：重试已登记的待清理项，返回是否确认及待处理 ID；调用方还等待设备锁释放，确认后台已经退出。
 - 网络断开：清理无法确认时报告 ID，不自动反复重入信令房间。
 
@@ -155,7 +159,7 @@ A、B 可以分别是 macOS、Windows 或 Linux；是否可用取决于两端是
 
 每次新建会话在 OPEN 前同步保存意图，在确认归属后记录会话 ID 和初始清单中的正值 `created_at_ms`。记录限定于目标设备、账号及控制端身份，并用随机后台实例标识区分当前任务和旧任务。只保存显式允许的编号、时间与身份指纹，终端内容和凭据不进入记录。
 
-下一次 `connect` 新建会话前检查旧记录；`cleanup` 可以明确触发核对。一般目标只有身份、编号、创建时间一致且远端为 `detached` 时自动 KILL，随后重新查询确认。已消失或 ID 被复用时结束旧记录。无创建时间、无 OPEN 确认、身份不同、网络失败或核对超时均保留，不根据稍后出现的会话猜测归属。协议不提供原子的“比较创建时间后删除”操作，核对和 KILL 是相邻请求。
+下一次新建远端终端前检查旧记录；`cleanup` 可以明确触发核对。一般目标只有身份、编号、创建时间一致且远端为 `detached` 时自动 KILL，随后重新查询确认。已消失或 ID 被复用时结束旧记录。无创建时间、无 OPEN 确认、身份不同、网络失败或核对超时均保留，不根据稍后出现的会话猜测归属。协议不提供原子的“比较创建时间后删除”操作，核对和 KILL 是相邻请求。
 
 真实 Windows 验证显示：原后台被 SIGKILL 后，原生清单仍报告 `state:running`，并提供 `created_at_ms`、`last_active_ms` 和 Windows Shell 描述；它没有可靠的接入状态标志。新建会话的初始归属清单符合该已验证形状时，版本 2 记录 `windows_ephemeral` 策略，仅用于本工具默认临时会话。恢复仍要求旧后台、同账号/控制端和同创建身份，额外间隔 250 毫秒复查活动、状态及创建时间；活动变化或信息不足时保留。版本 1 记录默认 `detached_only`，升级不追认该策略。
 

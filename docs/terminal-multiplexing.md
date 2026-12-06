@@ -1,70 +1,70 @@
-# 同一目标的多个终端会话
+# 多 session 与多终端
 
-一台远端可以同时存在多个独立终端会话。每个会话有自己的 Shell 进程、变量和输入输出；它们共享本机到该目标的逻辑 UU 连接。当前实现已接入正式命令，无需为每个终端重新加入信令房间。
+模型是 **一条 UU 连接 → 多个 session → 每个 session 下多个独立终端**。session 是命名的管理分组；终端才是运行 PowerShell、bash、zsh 等 Shell 的实际环境。
 
-## 创建、接回与关闭
-
-| 命令 | 行为 | 本地客户端退出之后 |
-| --- | --- | --- |
-| `uu new windows` | 创建保留会话，打印远端稳定会话 ID | 会话继续存在；不要求本地 TTY，也不自动接入 |
-| `uu sessions windows` | 列出目标上的会话 | 不创建或结束 Shell |
-| `uu attach windows SESSION_ID` | 接入已有会话 | Ctrl+] 或关闭本地窗口只分离，可再次接回 |
-| `uu close windows SESSION_ID` | 明确结束指定会话及其中的程序 | 确认远端关闭 |
-| `uu connect windows` | 创建临时会话并接入 | 尝试清理本次会话，等待确认 |
-| `uu disconnect windows` | 关闭空闲 UU 连接 | 不删除已保留的会话；有活跃客户端时拒绝断开 |
-
-例如：
+## 使用
 
 ```sh
-uu new windows                     # 返回 SESSION_ID
+uu connect windows
+uu session new windows dev
+uu session new windows build
+uu terminal new windows dev       # dev 的第一个终端，返回 TERMINAL_ID
+uu terminal new windows dev       # dev 的第二个终端
+uu terminal new windows build     # build 的第一个终端
+uu terminal new windows build     # build 的第二个终端
 uu sessions windows
-uu attach windows SESSION_ID       # 可以在多个 Ghostty 窗口接入不同会话
-uu close windows SESSION_ID
+uu terminal list windows dev
+uu terminal attach windows dev TERMINAL_ID
 ```
 
-显式 `new` 对应 UU App 中“新建会话”的生命周期。当前命令按稳定 ID 操作，名称和 Shell 由远端默认生成；没有实现官方 App 的命名、重命名及自选 Shell 选项。在远端输入 `exit` 仍会结束该 Shell。
+在不同 Ghostty 窗口里接入不同终端即可并行操作。每个终端有自己的进程、变量、目录和输入输出；同组内的两个 PowerShell 也互不混流。
 
-`new` 成功解除自动清理责任：后台空闲退出、控制端退出或后续临时会话的崩溃恢复，都不会自动删除它。保留会话需要主动 `close`。有效创建请求的 `--json` 成功结果包含 `ok`、`target`、`session_id`、`persistent: true`；失败结果包含 `ok: false`、`session_id: null` 和 `error`。如果命令在回复到达前中断，可用 `sessions` 核对是否已经创建。
-
-## 编号与传输
-
-同一目标使用一个信令 WebSocket、一个 WebRTC peer。TERM 帧头里的编号与远端 LIST 里的稳定 ID 分开维护：
-
-| 编号 | 用途 | 删除权限 |
+| 操作 | 作用 | 保留内容 |
 | --- | --- | --- |
-| 传输编号 | OPEN 回复、STDIN、STDOUT、RESIZE、DETACH 等数据分流 | 不能据此认定远端会话归属 |
-| 稳定会话 ID | 会话清单、接回、指定关闭、持久清理记录 | 新建会话必须经过清单差异与创建身份核对 |
+| `connect TARGET` | 建立并保持连接，不创建 Shell | 各 session 及终端 |
+| `session new TARGET NAME` | 创建空的 session | 不创建终端 |
+| `sessions TARGET` / `session list TARGET` | 列出命名分组及登记终端数 | 只读查询 |
+| `terminal new TARGET SESSION` | 在指定组内创建保留终端 | 输出终端 ID，不自动接入 |
+| `terminal list TARGET SESSION` | 只列出该组的终端 | 已结束的登记成员显示 exited |
+| `terminal attach TARGET SESSION ID` | 接入指定成员 | Ctrl+] 或关闭本地窗口只分离 |
+| `terminal close TARGET SESSION ID` | 结束该组的指定终端 | 组及其他终端保留 |
+| `session close TARGET NAME` | 结束该组全部终端并删除组 | 其他 session 不受影响 |
+| `disconnect TARGET` | 关闭空闲连接 | 保留 session 与终端；有活跃客户端则拒绝 |
 
-Windows 实机确认，下列两个请求可同时承载不同 PowerShell：
+以上管理查询支持 `--json`，交互 `terminal attach` 不使用 JSON。Shell 内的 `exit` 会结束该终端。旧 `new / attach / close / list / terminal` 平面入口继续处理未分组的原生终端，推荐新脚本使用分层入口。
 
-```text
-TERM OPEN，帧头传输编号 = 1，JSON session_id = 0，option = "none"
-TERM OPEN，帧头传输编号 = 2，JSON session_id = 0，option = "none"
-```
+## 持久性与归属
 
-正式客户端选择随机的正值起始编号，再依次分配；分配时排除远端已存在的稳定 ID 和本地活跃传输编号，同一 peer 内不重复分配新建编号，也不在计数耗尽时绕回。排除远端已有 ID 同时避免现有 Mac/Linux 协议把新建请求解释为接回。编号随机化用于减少多个控制端同时分配的碰撞，不替代清单归属核对。
+分组在本机私有状态目录保存，按目标、账号和控制端身份隔离；其他控制端不会自动同步分组。UU App 仍能看到各个实际终端。本工具的 session 分组是高于 UU 原生 TERM 终端的管理对象，不会把已有未分组终端自动归入某组。
 
-已有会话的接回沿用现有兼容协议：帧头和 JSON 均传远端稳定 ID，输入输出按回复确认的传输编号处理。活跃映射同时记录传输编号与稳定 ID，禁止两个本地客户端重复接入同一会话。
+分组记录只包含名称、UUID、稳定终端 ID 和初始创建时间。组名相同而 UUID 不同，表示组已经删除后重建；旧的异步创建请求不能写进这个新组。元数据写失败时，不把尚未保存成员关系的远端终端交付为成功保留终端。
 
-旧被控端如果仍返回共享编号 `0`，后台会拒绝第二个活跃终端。如果返回其他已占用编号，也会拒绝接入，不能覆盖原客户端。新建会话不采用从 OPEN 帧头直接推导删除权限的旧逻辑。
+终端创建先登记临时清理意图，用 OPEN 前后清单差异确认稳定 ID，再把带创建身份的成员写入 session。分离并确认终端仍存在后，才解除自动清理责任。控制端或后台重启后，成功保留的分组和终端继续存在；未完成创建仍由原有恢复记录处理。
 
-## 保留与清理的边界
+关闭操作只处理选定组中已登记的成员。远端稳定 ID 和初始创建时间必须一致才会发送 KILL；记录缺失或编号被复用时，只清除旧关联，不结束替代进程。每个成员的处理进度单独保存，中断和重试不会丢掉尚未完成的记录。主动关闭的终端会通知对应的本地客户端退出。
 
-每次新建在 OPEN 前登记持久清理意图，在接受输入或返回稳定 ID 前立即比较前后清单。只有唯一的新稳定 ID 能取得清理归属；正值传输编号即使等于一个已有稳定 ID，也不会被误认为接回或获得删除权限。归属不确定时保留记录，不猜测应删除哪个会话。
+## 传输编号
 
-临时 `connect` 在客户端离开后按稳定 ID 清理。显式 `new` 在确认归属后发送 DETACH，再次查询会话仍存在，才删除自动清理记录并回复成功。保留失败时，清理句柄仍留在连接外层，由正常清理路径处理。主动创建成功后，即使回复未到达本地客户端，会话也可能已经保留，可通过清单核对。
+同一目标的所有组与终端使用一个信令 WebSocket 和一个 WebRTC peer。UU TERM 帧头的传输编号与清单中的稳定 ID 分开处理：
 
-显式接回始终只分离。后台崩溃后的自动恢复继续核对持久记录中的目标、账号、控制端、稳定 ID 和创建时间，不根据传输编号结束会话。其他控制端同时新建导致清单归属不唯一时，当前协议没有原子的归属确认操作；客户端因此拒绝猜测。
+- 传输编号负责 OPEN 回复、STDIN、STDOUT、RESIZE 与 DETACH 的分流。
+- 稳定远端 ID 负责接回、明确关闭和持久归属；新入口把它显示为 `terminal_id`。
+- 新建请求的 JSON `session_id = 0` 是现有 UU 协议字段，不是本工具的命名 session。
+
+Windows 实机验证，同一 peer 上用两个不同正值帧头编号、配合 `session_id = 0`，可创建两个独立 PowerShell。正式实现采用随机正值起始编号并递增，排除已知远端 ID 和活跃传输编号，当前 peer 内不重复分配新建编号。已有终端的接回使用兼容协议，并额外验证所属组和创建身份。
+
+正值 OPEN 帧头不提供删除权限。旧被控端若返回共享传输编号 `0`，继续拒绝第二个活跃终端；返回已被占用的其他编号也会拒绝接入。UU 协议没有原子的“按创建身份比较后关闭”，因此仍不能宣称跨控制端的绝对排他保证。
 
 ## 验证范围
 
-2026-12-06，macOS 控制端到原生 Windows 被控端的正式入口通过 12 项无屏幕实测，包括：
+2026-12-06，macOS 控制端到原生 Windows 被控端的公开命令通过 17 项无屏幕实测：
 
-- 两个公开 `uu connect` 通过真实本地 PTY 同时运行，PowerShell 进程不同，变量和输入输出独立。
-- 关闭一个终端后另一个继续执行；强制结束本测试的前台进程后，只清理对应临时会话。
-- 两个终端并发时，文件查询和第三个非交互 `exec` 正常完成。
-- 两次公开 `uu new` 生成不同保留会话；接回后分离，两个会话仍存在且没有自动清理记录。
-- 两个保留会话与两个临时会话共存；强制结束本测试的后台再恢复，两个临时会话被清理，保留会话及原有会话继续存在。
-- 再次接回保留会话可执行命令；最后仅删除实验创建的会话。原有会话的稳定 ID 和创建时间未变化，待清理记录为 `0`。
+- `connect` 不创建终端；显式连接超过原空闲期限仍保持。
+- 新建两个空 session 不创建 Shell；随后每组新建两个 PowerShell，分组清单与成员清单一致。
+- 四个 PowerShell 的 PID 不同、变量和输入输出独立；跨组接入被拒绝。
+- 分离再接回保持原进程；关闭一个终端，组内其他终端和另一组继续工作。
+- 关闭整个 session，组内活跃客户端退出，另一组的两个终端仍可执行命令。
+- 强制结束本测试后台后重连，剩余分组、成员关系、PowerShell PID 和变量恢复；没有把保留终端当作临时残留删除。
+- 活跃终端使断开请求被拒绝；最终关闭实验分组并断开成功。未分组的原有终端保留，实验分组、终端及临时清理记录均无残留。
 
-本地回归包含 255 个后端测试、24 个启动器测试，以及 35 个安装后 CLI 测试；另一个启动器子进程夹具按原有设置忽略。Linux x86_64 控制端完成交叉构建。这些结果不代表已经实测所有被控端版本、Linux/macOS 被控端、长期高负载或不同目标之间的并发。
+本地测试包括 266 个后端测试、25 个启动器测试、40 个安装后 CLI 测试，另一个启动器夹具保持原有忽略设置。Linux x86_64 控制端已通过交叉构建；原生设备验证范围仍限于上述 Mac → Windows 组合，不代表所有被控端版本或长期高负载均已验证。

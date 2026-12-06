@@ -3190,12 +3190,740 @@ index 997046445afab2ff76fb5a8e62f9fd8a9fa5f8c2..1174559d84ada2036ce901a2fe8be18f
                          self.report(task,done,total);return Ok(())
                      }
                      if let Some(mut d)=open.remove(&index){
+diff --git a/src/viewer/tools/groups.rs b/src/viewer/tools/groups.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1cf2988db7047bf76e8bf7b2cbbd35a74b4d22b5
+--- /dev/null
++++ b/src/viewer/tools/groups.rs
+@@ -0,0 +1,470 @@
++//! Named logical sessions group independent remote terminals. Only names,
++//! stable ids and creation timestamps persist; UU authentication and terminal
++//! contents never enter this file. The broker serializes remote mutations.
++use super::{recovery, terminal::Terminal};
++use serde::{Deserialize, Serialize};
++use serde_json::{json, Value};
++use std::{
++    collections::{BTreeMap, HashSet},
++    fs::{File, OpenOptions},
++    io::{Read, Write},
++    os::unix::fs::OpenOptionsExt,
++    path::{Path, PathBuf},
++    sync::{Arc, Mutex},
++};
++
++const LIMIT: u64 = 1024 * 1024;
++
++/// Local IPC operations; none are new UU wire messages.
++#[derive(Clone, Serialize, Deserialize)]
++#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
++pub enum Request {
++    SessionNew { name: String },
++
++    SessionList,
++
++    SessionClose { name: String },
++
++    TerminalNew { name: String },
++
++    TerminalList { name: String },
++
++    TerminalClose { name: String, ids: Vec<u32> },
++}
++
++#[derive(Clone, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct Member {
++    pub terminal_id: u32,
++
++    pub created_at_ms: u64,
++}
++
++#[derive(Clone, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Session {
++    id: String,
++
++    name: String,
++
++    created_at_ms: u64,
++
++    terminals: Vec<Member>,
++}
++
++#[derive(Clone, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Document {
++    version: u8,
++
++    device: String,
++
++    /// Fingerprint of account and controller identity, never a token.
++    scope: String,
++
++    sessions: BTreeMap<String, Session>,
++}
++
++#[derive(Clone)]
++pub struct Store(Arc<Inner>);
++
++struct Inner {
++    /// None replaces only persistence in local protocol fixtures.
++    path: Option<PathBuf>,
++
++    document: Mutex<Document>,
++}
++
++pub fn valid_name(name: &str) -> bool {
++    !name.is_empty()
++        && name.len() <= 96
++        && name != "."
++        && name != ".."
++        && name
++            .chars()
++            .all(|c| c.is_alphanumeric() || "-_.".contains(c))
++}
++
++fn timestamp() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .unwrap_or_default()
++        .as_millis()
++        .max(1) as u64
++}
++
++fn creation(row: &Value) -> Option<u64> {
++    row["created_at_ms"].as_u64().filter(|stamp| *stamp > 0)
++}
++
++fn matches(member: &Member, row: &Value) -> bool {
++    row["session_id"].as_u64() == Some(u64::from(member.terminal_id))
++        && creation(row) == Some(member.created_at_ms)
++}
++
++impl Default for Store {
++    fn default() -> Self {
++        Self(Arc::new(Inner {
++            path: None,
++            document: Mutex::new(Document {
++                version: 1,
++                device: "fixture".into(),
++                scope: "fixture".into(),
++                sessions: BTreeMap::new(),
++            }),
++        }))
++    }
++}
++
++impl Store {
++    /// The caller already owns this device's startup lock. Different account
++    /// or controller fingerprints select separate documents, never adopt one.
++    pub fn open(
++        directory: &Path,
++        device: &str,
++        user: &str,
++        controller: &str,
++    ) -> Result<Self, String> {
++        recovery::private_directory(directory, true)?;
++        let scope = recovery::scope(user, controller);
++        let path = directory.join(format!("{}-{scope}.json", recovery::stem(device)?));
++        let mut document = Document {
++            version: 1,
++            device: device.into(),
++            scope,
++            sessions: BTreeMap::new(),
++        };
++        match recovery::private_file(&path, false) {
++            Ok(file) => {
++                let mut bytes = Vec::new();
++                file.take(LIMIT + 1)
++                    .read_to_end(&mut bytes)
++                    .map_err(|_| "无法读取会话记录 / Cannot read session metadata")?;
++                if bytes.len() as u64 > LIMIT {
++                    return Err("会话记录超出大小限制 / Session metadata exceeds size limit".into());
++                }
++                let saved: Document = serde_json::from_slice(&bytes).map_err(|_| {
++                    "会话记录无效，原文件已保留 / Invalid session metadata; original file preserved"
++                })?;
++                if saved.version != 1
++                    || saved.device != device
++                    || saved.scope != document.scope
++                    || saved.sessions.len() > 128
++                {
++                    return Err(
++                        "会话记录身份或版本不匹配 / Session metadata identity or version mismatch"
++                            .into(),
++                    );
++                }
++                let mut ids = HashSet::new();
++                let mut total = 0;
++                for (name, session) in &saved.sessions {
++                    total += session.terminals.len();
++                    if !valid_name(name)
++                        || session.name != *name
++                        || session.id.len() != 36
++                        || session.created_at_ms == 0
++                        || !session
++                            .id
++                            .bytes()
++                            .all(|b| b.is_ascii_hexdigit() || b == b'-')
++                        || session.terminals.iter().any(|member| {
++                            member.terminal_id == 0
++                                || member.created_at_ms == 0
++                                || !ids.insert(member.terminal_id)
++                        })
++                    {
++                        return Err("会话记录中的对象身份无效 / Invalid session or terminal identity in metadata".into());
++                    }
++                }
++                if total > 1024 {
++                    return Err("登记终端数量超限 / Too many managed terminals".into());
++                }
++                document = saved;
++            }
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
++            Err(_) => {
++                return Err("无法读取私有会话记录 / Cannot read private session metadata".into())
++            }
++        }
++        Ok(Self(Arc::new(Inner {
++            path: Some(path),
++            document: Mutex::new(document),
++        })))
++    }
++
++    /// Commit a private replacement before publishing new memory state. Errors
++    /// before rename keep the old document. If directory sync fails after the
++    /// rename, memory follows the committed file even though durability is not
++    /// acknowledged; callers retain remote cleanup ownership on that error.
++    fn update<T>(
++        &self,
++        change: impl FnOnce(&mut Document) -> Result<T, String>,
++    ) -> Result<T, String> {
++        let mut current = self.0.document.lock().unwrap();
++        let mut next = current.clone();
++        let result = change(&mut next)?;
++        let bytes = serde_json::to_vec(&next)
++            .map_err(|_| "无法编码会话记录 / Cannot encode session metadata")?;
++        if bytes.len() as u64 > LIMIT {
++            return Err("会话记录超出大小限制 / Session metadata exceeds size limit".into());
++        }
++        if let Some(path) = &self.0.path {
++            let directory = path
++                .parent()
++                .ok_or("会话记录路径无效 / Invalid session metadata path")?;
++            recovery::private_directory(directory, false)?;
++            // Validate an existing destination before replacing it; never erase
++            // a symlink or special file in place of our own state document.
++            match recovery::private_file(path, false) {
++                Ok(_) => {}
++                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
++                Err(_) => {
++                    return Err("会话记录目标不安全 / Unsafe session metadata destination".into())
++                }
++            }
++            let temporary = directory.join(format!(".session-{}", crate::viewer::wire::uuid()));
++            let mut committed = false;
++            let written = (|| -> Result<(), String> {
++                let mut file = OpenOptions::new()
++                    .write(true)
++                    .create_new(true)
++                    .mode(0o600)
++                    .custom_flags(libc::O_NOFOLLOW)
++                    .open(&temporary)
++                    .map_err(|_| "无法暂存会话记录 / Cannot stage session metadata")?;
++                file.write_all(&bytes)
++                    .and_then(|_| file.sync_all())
++                    .map_err(|_| "无法同步会话记录 / Cannot sync session metadata")?;
++                std::fs::rename(&temporary, path)
++                    .map_err(|_| "无法提交会话记录 / Cannot commit session metadata")?;
++                committed = true;
++                File::open(directory)
++                    .and_then(|directory| directory.sync_all())
++                    .map_err(|_| "无法同步会话记录目录 / Cannot sync session metadata directory")?;
++                Ok(())
++            })();
++            if let Err(error) = written {
++                let _ = std::fs::remove_file(&temporary);
++                if committed {
++                    *current = next;
++                }
++                return Err(error);
++            }
++        }
++        *current = next;
++        Ok(result)
++    }
++
++    pub fn require(&self, name: &str) -> Result<(), String> {
++        if !valid_name(name) {
++            return Err("会话名称无效 / Invalid session name".into());
++        }
++        if !self.0.document.lock().unwrap().sessions.contains_key(name) {
++            return Err("会话不存在，请先执行 uu session new / Session does not exist; create it with uu session new".into());
++        }
++        Ok(())
++    }
++
++    pub fn identity(&self, name: &str) -> Result<String, String> {
++        self.require(name)?;
++        self.0
++            .document
++            .lock()
++            .unwrap()
++            .sessions
++            .get(name)
++            .map(|session| session.id.clone())
++            .ok_or_else(|| "会话已不存在 / Session no longer exists".into())
++    }
++
++    pub fn create(&self, name: &str) -> Result<Value, String> {
++        if !valid_name(name) {
++            return Err("会话名称无效 / Invalid session name".into());
++        }
++        self.update(|document| {
++            if document.sessions.contains_key(name) { return Err("会话已存在 / Session already exists".into()); }
++            if document.sessions.len() >= 128 { return Err("会话数量已达上限 / Session limit reached".into()); }
++            let session = Session { id: crate::viewer::wire::uuid(), name: name.into(), created_at_ms: timestamp(), terminals: Vec::new() };
++            let result = json!({"ok":true,"session":{"id":session.id,"name":name,"created_at_ms":session.created_at_ms,"terminal_count":0}});
++            document.sessions.insert(name.into(), session);
++            Ok(result)
++        })
++    }
++
++    pub fn list(&self) -> Value {
++        let document = self.0.document.lock().unwrap();
++        json!(document
++            .sessions
++            .values()
++            .map(|session| json!({"id":session.id,"name":session.name,
++            "created_at_ms":session.created_at_ms,"terminal_count":session.terminals.len()}))
++            .collect::<Vec<_>>())
++    }
++
++    pub fn add(
++        &self,
++        name: &str,
++        identity: &str,
++        terminal_id: u32,
++        created_at_ms: u64,
++    ) -> Result<(), String> {
++        if terminal_id == 0 || created_at_ms == 0 {
++            return Err("无法登记未经确认的终端 / Cannot register an unconfirmed terminal".into());
++        }
++        self.update(|document| {
++            if document.sessions.values().any(|session| {
++                session
++                    .terminals
++                    .iter()
++                    .any(|member| member.terminal_id == terminal_id)
++            }) {
++                return Err(
++                    "终端已归属于一个会话 / Terminal is already assigned to a session".into(),
++                );
++            }
++            if document
++                .sessions
++                .values()
++                .map(|session| session.terminals.len())
++                .sum::<usize>()
++                >= 1024
++            {
++                return Err("登记终端数量已达上限 / Managed terminal limit reached".into());
++            }
++            let session = document
++                .sessions
++                .get_mut(name)
++                .ok_or("会话已不存在 / Session no longer exists")?;
++            if session.id != identity {
++                return Err(
++                    "创建终端期间会话已被替换 / Session was replaced during terminal creation"
++                        .into(),
++                );
++            }
++            session.terminals.push(Member {
++                terminal_id,
++                created_at_ms,
++            });
++            Ok(())
++        })
++    }
++
++    fn members(&self, name: &str) -> Result<Vec<Member>, String> {
++        self.require(name)?;
++        self.0
++            .document
++            .lock()
++            .unwrap()
++            .sessions
++            .get(name)
++            .map(|session| session.terminals.clone())
++            .ok_or_else(|| "会话已不存在 / Session no longer exists".into())
++    }
++
++    pub fn validate_attachment(&self, name: &str, id: u32, rows: &[Value]) -> Result<(), String> {
++        let member = self
++            .members(name)?
++            .into_iter()
++            .find(|member| member.terminal_id == id)
++            .ok_or("终端不属于指定会话 / Terminal does not belong to this session")?;
++        if !rows.iter().any(|row| matches(&member, row)) {
++            return Err("终端已结束或身份已变化 / Terminal ended or its identity changed".into());
++        }
++        Ok(())
++    }
++
++    pub fn terminals(&self, name: &str, rows: &[Value]) -> Result<Value, String> {
++        let members = self.members(name)?;
++        Ok(json!(members
++            .iter()
++            .map(|member| {
++                let row = rows.iter().find(|row| matches(member, row));
++                json!({"terminal_id":member.terminal_id,"created_at_ms":member.created_at_ms,
++                "state":row.and_then(|row|row.get("state")).cloned().unwrap_or(json!("exited")),
++                "shell":row.and_then(|row|row.get("shell")).cloned().unwrap_or(Value::Null)})
++            })
++            .collect::<Vec<_>>()))
++    }
++
++    pub(super) fn forget_terminal(&self, name: &str, id: u32) -> Result<(), String> {
++        self.update(|document| {
++            document
++                .sessions
++                .get_mut(name)
++                .ok_or("会话已不存在 / Session no longer exists")?
++                .terminals
++                .retain(|member| member.terminal_id != id);
++            Ok(())
++        })
++    }
++
++    /// Close only members whose stable id and original creation timestamp still
++    /// match. Missing/reused ids resolve metadata without killing replacements.
++    /// Progress is persisted per member, so cancellation and retries are safe.
++    pub async fn close(
++        &self,
++        terminal: &Terminal,
++        name: &str,
++        selected: Option<&[u32]>,
++    ) -> Result<Value, String> {
++        let mut members = self.members(name)?;
++        if let Some(ids) = selected {
++            if ids.is_empty()
++                || ids.len() > 128
++                || ids.contains(&0)
++                || ids
++                    .iter()
++                    .any(|id| !members.iter().any(|member| member.terminal_id == *id))
++            {
++                return Err("终端不属于指定会话 / Terminal does not belong to this session".into());
++            }
++            members.retain(|member| ids.contains(&member.terminal_id));
++        }
++        let mut closed = Vec::new();
++        let mut resolved = Vec::new();
++        for member in members {
++            if terminal
++                .list_sessions()
++                .await?
++                .iter()
++                .any(|row| matches(&member, row))
++            {
++                terminal.kill(member.terminal_id).await?;
++                if terminal
++                    .list_sessions()
++                    .await?
++                    .iter()
++                    .any(|row| matches(&member, row))
++                {
++                    return Err("终端关闭未获确认，原会话已保留 / Terminal close unconfirmed; session preserved".into());
++                }
++                closed.push(member.terminal_id);
++            } else {
++                resolved.push(member.terminal_id);
++            }
++            self.forget_terminal(name, member.terminal_id)?;
++        }
++        if selected.is_none() {
++            self.update(|document| {
++                if !document
++                    .sessions
++                    .get(name)
++                    .ok_or("会话已不存在 / Session no longer exists")?
++                    .terminals
++                    .is_empty()
++                {
++                    return Err("会话仍有终端 / Session still has terminals".into());
++                }
++                document.sessions.remove(name);
++                Ok(())
++            })?;
++        }
++        Ok(
++            json!({"ok":true,"session":name,"closed":closed,"resolved":resolved,"session_closed":selected.is_none()}),
++        )
++    }
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/src/viewer/tools/groups/tests.rs b/src/viewer/tools/groups/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1eb3586b9b4eff63f0b6154ef6d98e749a55214f
+--- /dev/null
++++ b/src/viewer/tools/groups/tests.rs
+@@ -0,0 +1,246 @@
++//! Persistence is real; the host below replaces only TERM inventory and KILL.
++//! Fixtures record operation ids, never terminal input, output or credentials.
++use super::*;
++use crate::viewer::tools::{self, terminal, Packet, Send, Transport};
++use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
++use tokio::sync::mpsc;
++
++/// Own a newly created private directory; teardown never touches user state.
++struct Directory(PathBuf);
++
++impl Directory {
++    fn new() -> Self {
++        let path = std::env::temp_dir().join(format!("uu-groups-{}", crate::viewer::wire::uuid()));
++        std::fs::DirBuilder::new()
++            .mode(0o700)
++            .create(&path)
++            .unwrap();
++        Self(path)
++    }
++
++    fn store(&self, account: &str, controller: &str) -> Store {
++        Store::open(&self.0, "aaaaaaaaaaaaaaaa", account, controller).unwrap()
++    }
++}
++
++impl Drop for Directory {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++/// Forward complete TERM requests to the fake host without inspecting payloads.
++struct Sender(mpsc::Sender<Packet>);
++
++#[async_trait::async_trait]
++impl Send for Sender {
++    async fn send(&self, channel: usize, data: Vec<u8>) -> Result<(), String> {
++        self.0
++            .send((channel, data))
++            .await
++            .map_err(|_| "fixture stopped".into())
++    }
++}
++
++/// Runs real terminal decoding and pending-response routing against a registry
++/// with stable creation identities. A trace distinguishes KILL from resolution.
++struct Host {
++    terminal: Terminal,
++
++    /// Shared remote registry, including creation timestamps for id-reuse tests.
++    rows: Arc<Mutex<Vec<Value>>>,
++
++    /// Stable ids only: resolution of a stale reference must not appear here.
++    kills: Arc<Mutex<Vec<u32>>>,
++
++    /// Retains reply routing and aborts only this fixture task on teardown.
++    _worker: tools::Abort<()>,
++}
++
++impl Host {
++    fn new(rows: Vec<Value>) -> Self {
++        let (tx, mut requests) = mpsc::channel(32);
++        let (input, rx) = mpsc::channel(32);
++        let (terminal, events) = Terminal::new(Transport(Arc::new(Sender(tx))), rx);
++        drop(events);
++        let rows = Arc::new(Mutex::new(rows));
++        let state = rows.clone();
++        let kills = Arc::new(Mutex::new(Vec::new()));
++        let trace = kills.clone();
++        let worker = tools::Abort(tokio::spawn(async move {
++            while let Some((channel, data)) = requests.recv().await {
++                assert_eq!(channel, tools::BINARY);
++                let frame = terminal::Decoder::default().push(&data).unwrap().remove(0);
++                let payload = match frame.kind {
++                    terminal::LIST_REQ => serde_json::to_vec(&*state.lock().unwrap()).unwrap(),
++                    terminal::KILL_REQ => {
++                        trace.lock().unwrap().push(frame.session);
++                        state
++                            .lock()
++                            .unwrap()
++                            .retain(|row| row["session_id"].as_u64() != Some(frame.session.into()));
++                        br#"{"code":0}"#.to_vec()
++                    }
++                    _ => panic!("session metadata must not create a shell"),
++                };
++                let kind = if frame.kind == terminal::LIST_REQ {
++                    terminal::LIST_RESP
++                } else {
++                    terminal::KILL_RESP
++                };
++                input
++                    .send((
++                        tools::BINARY,
++                        terminal::encode(kind, frame.session, &payload),
++                    ))
++                    .await
++                    .unwrap();
++            }
++        }));
++        Self {
++            terminal,
++            rows,
++            kills,
++            _worker: worker,
++        }
++    }
++}
++
++/// Multiple session groups and their members survive a broker restart while
++/// account/controller changes start with a separate, empty metadata namespace.
++#[test]
++fn groups_persist_and_scope_identity_does_not_adopt_foreign_members() {
++    let directory = Directory::new();
++    let store = directory.store("account", "controller");
++    store.create("dev").unwrap();
++    store.create("build").unwrap();
++    let identity = store.identity("dev").unwrap();
++    store.add("dev", &identity, 9, 100).unwrap();
++    store.add("dev", &identity, 10, 200).unwrap();
++    assert!(store.create("dev").is_err());
++    assert!(store
++        .add("build", &store.identity("build").unwrap(), 9, 100)
++        .is_err());
++
++    let reopened = directory.store("account", "controller");
++    assert_eq!(reopened.list(), store.list());
++    assert_eq!(reopened.members("dev").unwrap().len(), 2);
++    assert!(directory
++        .store("different", "controller")
++        .list()
++        .as_array()
++        .unwrap()
++        .is_empty());
++    assert!(directory
++        .store("account", "other")
++        .list()
++        .as_array()
++        .unwrap()
++        .is_empty());
++    let metadata = std::fs::metadata(store.0.path.as_ref().unwrap()).unwrap();
++    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
++}
++
++/// A group closed and recreated during remote OPEN cannot receive the earlier
++/// request's terminal merely because its human-readable name was reused.
++#[test]
++fn reused_group_name_rejects_the_old_creation_identity() {
++    let store = Store::default();
++    store.create("dev").unwrap();
++    let old = store.identity("dev").unwrap();
++    store
++        .update(|document| {
++            document.sessions.remove("dev");
++            Ok(())
++        })
++        .unwrap();
++    store.create("dev").unwrap();
++    assert_ne!(old, store.identity("dev").unwrap());
++    assert!(store.add("dev", &old, 9, 100).is_err());
++    assert!(store.members("dev").unwrap().is_empty());
++}
++
++/// Session names are logical keys, never paths or terminal commands.
++#[test]
++fn invalid_names_do_not_create_session_metadata() {
++    let store = Store::default();
++    for name in ["", ".", "..", "../dev", "a/b", "a\nb", "a\u{1b}b"] {
++        assert!(store.create(name).is_err());
++    }
++    store.create("开发-dev_1").unwrap();
++    assert_eq!(store.list().as_array().unwrap().len(), 1);
++}
++
++/// Refuse corrupt input without rewriting it, preserving material for review.
++#[test]
++fn corrupt_metadata_is_preserved_and_never_adopted() {
++    let directory = Directory::new();
++    let store = directory.store("account", "controller");
++    store.create("dev").unwrap();
++    let path = store.0.path.as_ref().unwrap();
++    std::fs::write(path, b"invalid metadata").unwrap();
++    assert!(Store::open(&directory.0, "aaaaaaaaaaaaaaaa", "account", "controller").is_err());
++    assert_eq!(std::fs::read(path).unwrap(), b"invalid metadata");
++}
++
++/// Replacing our state path with a symlink cannot overwrite its destination.
++#[test]
++fn symlink_metadata_is_refused_on_read_and_write() {
++    let directory = Directory::new();
++    let store = directory.store("account", "controller");
++    store.create("dev").unwrap();
++    let path = store.0.path.as_ref().unwrap();
++    let elsewhere = directory.0.join("elsewhere");
++    std::fs::write(&elsewhere, b"foreign state").unwrap();
++    std::fs::remove_file(path).unwrap();
++    std::os::unix::fs::symlink(&elsewhere, path).unwrap();
++    assert!(store.create("build").is_err());
++    assert!(Store::open(&directory.0, "aaaaaaaaaaaaaaaa", "account", "controller").is_err());
++    assert_eq!(std::fs::read(elsewhere).unwrap(), b"foreign state");
++}
++
++/// Closing dev kills only its still-matching member. A reused id and build's
++/// member remain, and only the dev group is removed from local metadata.
++#[tokio::test]
++async fn close_group_resolves_reused_ids_and_preserves_other_groups() {
++    let store = Store::default();
++    store.create("dev").unwrap();
++    store.create("build").unwrap();
++    let dev = store.identity("dev").unwrap();
++    let build = store.identity("build").unwrap();
++    store.add("dev", &dev, 9, 100).unwrap();
++    store.add("dev", &dev, 10, 200).unwrap();
++    store.add("build", &build, 11, 300).unwrap();
++    let host = Host::new(vec![
++        json!({"session_id":9,"created_at_ms":999}),
++        json!({"session_id":10,"created_at_ms":200}),
++        json!({"session_id":11,"created_at_ms":300}),
++    ]);
++    assert!(store
++        .validate_attachment("dev", 9, &host.rows.lock().unwrap())
++        .is_err());
++    let result = store.close(&host.terminal, "dev", None).await.unwrap();
++    assert_eq!(result["closed"], json!([10]));
++    assert_eq!(result["resolved"], json!([9]));
++    assert_eq!(*host.kills.lock().unwrap(), vec![10]);
++    assert!(store.require("dev").is_err());
++    assert!(store.require("build").is_ok());
++    assert_eq!(host.rows.lock().unwrap().len(), 2);
++}
++
++/// Selecting another group's id fails before any KILL and keeps both groups.
++#[tokio::test]
++async fn terminal_close_cannot_cross_group_boundaries() {
++    let store = Store::default();
++    store.create("dev").unwrap();
++    store
++        .add("dev", &store.identity("dev").unwrap(), 9, 100)
++        .unwrap();
++    let host = Host::new(vec![json!({"session_id":9,"created_at_ms":100})]);
++    assert!(store
++        .close(&host.terminal, "dev", Some(&[9, 10]))
++        .await
++        .is_err());
++    assert!(host.kills.lock().unwrap().is_empty());
++    assert_eq!(store.members("dev").unwrap().len(), 1);
++}
 diff --git a/src/viewer/tools/lifecycle.rs b/src/viewer/tools/lifecycle.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d4308490f01a1dcb2f160778b217b36c773537a4
+index 0000000000000000000000000000000000000000..4ce5a47987249ca0dbc714170a95e9937850750b
 --- /dev/null
 +++ b/src/viewer/tools/lifecycle.rs
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,372 @@
 +//! A terminal created for one command belongs to that command. Keep cleanup
 +//! outside its cancellable I/O future so signaling errors cannot skip deletion.
 +use super::{
@@ -3241,6 +3969,9 @@ index 0000000000000000000000000000000000000000..d4308490f01a1dcb2f160778b217b36c
 +    /// Stable LIST id confirmed to have been created by this invocation.
 +    owned: Option<u32>,
 +
++    /// Captured from the first owned inventory, never a later reused id.
++    created_at_ms: Option<u64>,
++
 +    /// Only the first post-OPEN inventory belongs to the observation window.
 +    /// Failure or cancellation must not let a later singleton acquire ownership.
 +    identification_started: bool,
@@ -3266,6 +3997,7 @@ index 0000000000000000000000000000000000000000..d4308490f01a1dcb2f160778b217b36c
 +            existing,
 +            wire: None,
 +            owned: None,
++            created_at_ms: None,
 +            identification_started: false,
 +        });
 +    }
@@ -3318,22 +4050,21 @@ index 0000000000000000000000000000000000000000..d4308490f01a1dcb2f160778b217b36c
 +        Ok(())
 +    }
 +
++    pub fn creation_time(&self) -> Option<u64> {
++        self.state.lock().unwrap().as_ref().and_then(|tracked|tracked.created_at_ms)
++    }
++
 +    fn persist_inventory(&self, rows: &[Value]) -> Result<(), String> {
 +        let owned = self.owned();
++        let matches: Vec<_> = rows.iter().filter(|row| owned.is_some()
++            && row["session_id"].as_u64() == owned.map(u64::from)).collect();
++        let row = if matches.len() == 1 { Some(matches[0]) } else { None };
++        if let Some(tracked) = self.state.lock().unwrap().as_mut() {
++            tracked.created_at_ms = row.and_then(|row|row["created_at_ms"].as_u64()).filter(|stamp|*stamp>0);
++        }
 +        let mut durable = self.durable.lock().unwrap();
 +        if let Some(record) = durable.as_mut() {
-+            let matches: Vec<_> = rows
-+                .iter()
-+                .filter(|row| owned.is_some() && row["session_id"].as_u64() == owned.map(u64::from))
-+                .collect();
-+            let row = if matches.len() == 1 {
-+                Some(matches[0])
-+            } else {
-+                None
-+            };
-+            record
-+                .journal
-+                .capture_inventory(&record.record_id, owned, row)?;
++            record.journal.capture_inventory(&record.record_id, owned, row)?;
 +            record.identity_captured = true;
 +        }
 +        Ok(())
@@ -3464,6 +4195,8 @@ index 0000000000000000000000000000000000000000..d4308490f01a1dcb2f160778b217b36c
 +    entries: Arc<Mutex<Vec<Cleanup>>>,
 +
 +    journal: Option<Journal>,
++
++    pub groups: super::groups::Store,
 +}
 +
 +impl Registry {
@@ -3501,6 +4234,7 @@ index 0000000000000000000000000000000000000000..d4308490f01a1dcb2f160778b217b36c
 +        Ok(Self {
 +            entries: Default::default(),
 +            journal: Some(Journal::open(directory, device, user, controller)?),
++            groups: super::groups::Store::open(&directory.parent().ok_or("Invalid state directory")?.join("sessions"),device,user,controller)?,
 +        })
 +    }
 +
@@ -3563,12 +4297,13 @@ index 0000000000000000000000000000000000000000..d4308490f01a1dcb2f160778b217b36c
 +    }
 +}
 diff --git a/src/viewer/tools/mod.rs b/src/viewer/tools/mod.rs
-index 3fa50362e2245f13bb05859a441eb27b14fa6579..ff26f0519e2746634520d2c57a0bf2d8319805c2 100644
+index 3fa50362e2245f13bb05859a441eb27b14fa6579..62ae3415cef0e8372ac49c8d1fe96fc60b3543da 100644
 --- a/src/viewer/tools/mod.rs
 +++ b/src/viewer/tools/mod.rs
-@@ -1,9 +1,14 @@
+@@ -1,9 +1,15 @@
  //! Tool transports use only this peer's ordered channels; payloads are never logged.
  pub mod terminal;
++pub mod groups;
 +pub mod lifecycle;
 +pub mod execution;
 +pub mod recovery;
@@ -3583,7 +4318,7 @@ index 3fa50362e2245f13bb05859a441eb27b14fa6579..ff26f0519e2746634520d2c57a0bf2d8
  use crate::protocol::{decode_wire,WireValue};
 diff --git a/src/viewer/tools/recovery.rs b/src/viewer/tools/recovery.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a118b06896ee190b5c2e090dc112b89e4da19a00
+index 0000000000000000000000000000000000000000..0c30c16ca3eb97b320966a2927028fd16e29b320
 --- /dev/null
 +++ b/src/viewer/tools/recovery.rs
 @@ -0,0 +1,610 @@
@@ -3690,7 +4425,7 @@ index 0000000000000000000000000000000000000000..a118b06896ee190b5c2e090dc112b89e
 +}
 +
 +/// Hash identity fields with length prefixes; never persist authentication data.
-+fn scope(user: &str, controller: &str) -> String {
++pub(super) fn scope(user: &str, controller: &str) -> String {
 +    let mut hash = Sha256::new();
 +    for field in [user, controller] {
 +        hash.update((field.len() as u64).to_be_bytes());
@@ -3700,7 +4435,7 @@ index 0000000000000000000000000000000000000000..a118b06896ee190b5c2e090dc112b89e
 +}
 +
 +/// Use a validated device identity as a stable, path-safe filename key.
-+fn stem(device: &str) -> Result<String, String> {
++pub(super) fn stem(device: &str) -> Result<String, String> {
 +    if device.len() != 16
 +        || !device
 +            .bytes()
@@ -3712,7 +4447,7 @@ index 0000000000000000000000000000000000000000..a118b06896ee190b5c2e090dc112b89e
 +}
 +
 +/// Inspection leaves absent directories absent; writers create private paths.
-+fn private_directory(directory: &Path, create: bool) -> Result<bool, String> {
++pub(super) fn private_directory(directory: &Path, create: bool) -> Result<bool, String> {
 +    if create {
 +        std::fs::DirBuilder::new()
 +            .recursive(true)
@@ -3737,7 +4472,7 @@ index 0000000000000000000000000000000000000000..a118b06896ee190b5c2e090dc112b89e
 +}
 +
 +/// Refuse symlinks and special files without waiting on a FIFO's other endpoint.
-+fn private_file(path: &Path, create: bool) -> Result<File, std::io::Error> {
++pub(super) fn private_file(path: &Path, create: bool) -> Result<File, std::io::Error> {
 +    let file = OpenOptions::new()
 +        .read(true)
 +        .write(create)
@@ -5351,10 +6086,10 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..4a818da598470e2b4c3600252e0e73d2
  }
  
 diff --git a/src/viewer/tools/terminal_ipc.rs b/src/viewer/tools/terminal_ipc.rs
-index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bdd3418971 100644
+index addf567fdd4aa99a4992025e14d3016222a0be34..941489435147bf255918e41c608f6537e3389da7 100644
 --- a/src/viewer/tools/terminal_ipc.rs
 +++ b/src/viewer/tools/terminal_ipc.rs
-@@ -1,59 +1,553 @@
+@@ -1,59 +1,639 @@
 -//! Local TTY clients share the list process's Terminal; no cloud credentials cross IPC.
 -use super::{terminal::{Terminal,Event},cli};
 -use std::{path::{Path,PathBuf},sync::Arc};
@@ -5398,6 +6133,24 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +
 +#[derive(Serialize, Deserialize)]
 +pub(super) enum Message {
++    Connect,
++
++    Connected,
++
++    Group(super::groups::Request),
++
++    GroupResult(serde_json::Value),
++
++    AttachTerminal {
++        name: String,
++
++        terminal_id: u32,
++
++        cols: u16,
++
++        rows: u16,
++    },
++
 +    File(file_ipc::Request),
 +
 +    FileDone(file_ipc::Outcome),
@@ -5652,6 +6405,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +        let (stop, mut stopping) = mpsc::channel::<(UnixStream, bool)>(4);
 +        let started = tokio::time::Instant::now();
 +        let mut idle = tokio::time::Instant::now() + idle_timeout;
++        let pinned=Arc::new(std::sync::atomic::AtomicBool::new(false));
 +        loop {
 +            tokio::select! {
 +                accepted=self.listener.accept(),if clients.len()<32=>{
@@ -5661,6 +6415,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +                    let presence=ClientPresence(live.clone());
 +                    let stop=stop.clone();
 +                    let files=self.files.clone();
++                    let pinned=pinned.clone();
 +                    clients.spawn(async move{
 +                        let first=tokio::time::timeout(super::TIMEOUT,read(&mut socket)).await;
 +                        let passive=!matches!(&first,Ok(Ok(message)) if !matches!(message,Message::Inspect|Message::Features|Message::Ping));
@@ -5668,13 +6423,19 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +                            Ok(Ok(Message::Inspect))=>{
 +                                let mut snapshot=registry.diagnostics();
 +                                snapshot["state"]=serde_json::json!("connected");
++                                snapshot["explicit_connection"]=serde_json::json!(pinned.load(std::sync::atomic::Ordering::SeqCst));
++                                snapshot["sessions"]=registry.groups.list();
 +                                snapshot["uptime_seconds"]=serde_json::json!(started.elapsed().as_secs());
 +                                snapshot["local_clients"]=serde_json::json!(presence.0.load(std::sync::atomic::Ordering::SeqCst).saturating_sub(1));
 +                                snapshot["files"]=files.as_ref().map(|files|files.diagnostics()).unwrap_or(serde_json::Value::Null);
 +                                let _=write(&mut socket,&Message::Snapshot(snapshot)).await;
 +                            },
 +                            Ok(Ok(Message::Features))=>{
-+                                let _=write(&mut socket,&Message::Capabilities(serde_json::json!({"protocol_version":1,"exec":true,"files":files.is_some(),"remove_file":files.is_some(),"status":true,"session_create":true,"terminal_multiplexing":true}))).await;
++                                let _=write(&mut socket,&Message::Capabilities(serde_json::json!({"protocol_version":1,"exec":true,"files":files.is_some(),"remove_file":files.is_some(),"status":true,"session_create":true,"terminal_multiplexing":true,"session_groups":true,"connection_session":true}))).await;
++                            },
++                            Ok(Ok(Message::Connect))=>{
++                                pinned.store(true,std::sync::atomic::Ordering::SeqCst);
++                                let _=write(&mut socket,&Message::Connected).await;
 +                            },
 +                            Ok(Ok(Message::File(request)))=>{let _presence=presence;if let Some(files)=files{files.serve(socket,request).await;}else{let _=write(&mut socket,&Message::Failure("File service unavailable".into())).await;}},
 +                            Ok(Ok(Message::Disconnect))=>{drop(presence);let _=stop.send((socket,false)).await;},
@@ -5720,7 +6481,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +                completed=clients.join_next(),if !clients.is_empty()=>{
 +                    if matches!(completed,Some(Ok(true))){idle=tokio::time::Instant::now()+idle_timeout;}
 +                },
-+                _=tokio::time::sleep_until(idle),if clients.is_empty()=>return Ok(()),
++                _=tokio::time::sleep_until(idle),if clients.is_empty()&&!pinned.load(std::sync::atomic::Ordering::SeqCst)=>return Ok(()),
 +            }
 +        }
 +    }
@@ -5738,7 +6499,19 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +
 +/// Transport route -> stable remote session id. Never use a route as deletion
 +/// authority; attachments must also be excluded by the stable id they target.
-+type Sessions = Arc<std::sync::Mutex<std::collections::HashMap<u32, Option<u32>>>>;
++type Sessions = Arc<std::sync::Mutex<std::collections::HashMap<u32, Attachment>>>;
++
++struct Attachment {
++    stable: Option<u32>,
++
++    stop: tokio::sync::watch::Sender<bool>,
++}
++
++fn stop_terminals(active: &Sessions, ids: &[u32]) {
++    for entry in active.lock().unwrap().values() {
++        if entry.stable.is_some_and(|stable|ids.contains(&stable)) { let _=entry.stop.send(true); }
++    }
++}
 +
 +struct Active {
 +    id: u32,
@@ -5775,7 +6548,38 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +    mut output: broadcast::Receiver<Event>,
 +    registry: Option<lifecycle::Registry>,
 +) -> Result<(), String> {
++    let creation_group=match &first {
++        Message::Group(super::groups::Request::TerminalNew{name})=>Some(name.clone()),
++        _=>None,
++    };
++    let attachment_group=match &first {
++        Message::AttachTerminal{name,..}=>Some(name.clone()),
++        _=>None,
++    };
 +    match first {
++        Message::Group(ref request) if creation_group.is_none()=> {
++            // Keep attachment creation excluded until closed clients are notified.
++            let group_guard=opening.lock().await;
++            let result=async {
++                let registry=registry.as_ref().ok_or("分组会话需要带归属的后台 / Grouped sessions require a scoped broker")?;
++                match request {
++                    super::groups::Request::SessionNew{name}=>registry.groups.create(name),
++                    super::groups::Request::SessionList=>Ok(registry.groups.list()),
++                    super::groups::Request::TerminalList{name}=>registry.groups.terminals(name,&t.list_sessions().await?),
++                    super::groups::Request::SessionClose{name}=>registry.groups.close(&t,name,None).await,
++                    super::groups::Request::TerminalClose{name,ids}=>registry.groups.close(&t,name,Some(ids)).await,
++                    _=>unreachable!(),
++                }
++            }.await;
++            if let Ok(value)=&result {
++                let ids=value["closed"].as_array().into_iter().flatten()
++                    .filter_map(|id|id.as_u64().and_then(|id|u32::try_from(id).ok())).collect::<Vec<_>>();
++                stop_terminals(&active,&ids);
++            }
++            drop(group_guard);
++            let response=match result {Ok(value)=>Message::GroupResult(value),Err(error)=>Message::Failure(error)};
++            return write(&mut socket,&response).await;
++        },
 +        Message::Ping => return write(&mut socket, &Message::Pong(1)).await,
 +        Message::List => {
 +            let response = match t.list_sessions().await {
@@ -5814,6 +6618,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +                if let Some(registry) = &registry {
 +                    registry.closed(ids)?;
 +                }
++                stop_terminals(&active,ids);
 +                Ok::<_, String>(())
 +            }
 +            .await;
@@ -5828,7 +6633,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +        }
 +        _ => {}
 +    }
-+    let is_creation = matches!(first, Message::Create);
++    let is_creation = matches!(first, Message::Create) || creation_group.is_some();
 +    let is_execution = matches!(first, Message::OpenExec);
 +    let first = if is_execution || is_creation {
 +        Message::Open {
@@ -5836,6 +6641,8 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +            cols: 160,
 +            rows: 40,
 +        }
++    } else if let Message::AttachTerminal{terminal_id,cols,rows,..}=first {
++        Message::Open{session:Some(terminal_id),cols,rows}
 +    } else {
 +        first
 +    };
@@ -5848,12 +6655,20 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +        return Err("Expected local terminal open".into());
 +    };
 +    let cleanup = lifecycle::Cleanup::default();
++    let (stop,mut stopped)=tokio::sync::watch::channel(false);
++    let mut group_identity=None;
 +    let opened=async {
 +        let _guard=opening.lock().await;
++        if let Some(name)=&creation_group {
++            group_identity=Some(registry.as_ref().ok_or("会话管理服务不可用 / Session service unavailable")?.groups.identity(name)?);
++        }
++        if let Some(name)=&attachment_group {
++            registry.as_ref().ok_or("会话管理服务不可用 / Session service unavailable")?.groups.validate_attachment(name,session.ok_or("缺少终端编号 / Missing terminal id")?,&t.list_sessions().await?)?;
++        }
 +        if is_creation && registry.is_none() { return Err("Persistent sessions require a scoped broker".into()); }
 +        if session==Some(0) || session.is_some_and(|id| {
 +            let active=active.lock().unwrap();
-+            active.contains_key(&id) || active.values().any(|stable| *stable==Some(id))
++            active.contains_key(&id) || active.values().any(|entry| entry.stable==Some(id))
 +        }) {
 +            return Err("Terminal session already attached locally or invalid".to_owned())
 +        }
@@ -5902,7 +6717,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +        }
 +        let mut active=active.lock().unwrap();
 +        if active.contains_key(&id) { return Err("Terminal transport route is already active".into()); }
-+        active.insert(id,session.or_else(||cleanup.owned()));
++        active.insert(id,Attachment{stable:session.or_else(||cleanup.owned()),stop});
 +        Ok::<_,String>(id)
 +    }.await;
 +    let id = match opened {
@@ -5933,9 +6748,15 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
      };
 -    let _active=Active{id,sessions:active};
 +    if is_creation {
-+        let preserved=cleanup.preserve().await;
++        let preserved=async {
++            if let Some(name)=&creation_group {
++                registry.as_ref().ok_or("会话管理服务不可用 / Session service unavailable")?.groups.add(name,group_identity.as_deref().ok_or("缺少会话身份 / Missing session identity")?,
++                    cleanup.owned().ok_or("缺少终端身份 / Missing terminal identity")?,cleanup.creation_time().ok_or("无法确认终端创建时间 / Terminal creation time unavailable")?)?;
++            }
++            cleanup.preserve().await
++        }.await;
 +        let response=match preserved {
-+            Ok(id)=>Message::Created(id),
++            Ok(id)=>if let Some(name)=&creation_group {Message::GroupResult(serde_json::json!({"ok":true,"session":name,"terminal_id":id,"persistent":true}))}else{Message::Created(id)},
 +            Err(error)=> {
 +                let _=tokio::time::timeout(std::time::Duration::from_secs(5),cleanup.finish()).await;
 +                Message::Failure(error)
@@ -5958,7 +6779,15 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
          let _reader=super::Abort(tokio::spawn(async move{loop{
              let message=read(&mut r).await;let failed=message.is_err();
              if tx.send(message).await.is_err() || failed{break}
-@@ -71,82 +565,1186 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
+@@ -63,6 +643,7 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
+                 Message::Input(b)=>t.write(id,&b).await?,Message::Resize(c,r)=>t.resize(id,c,r).await?,Message::Close=>break,
+                 _=>return Err("Invalid local terminal command".into()),
+             },
++            _=stopped.changed()=>{write(&mut w,&Message::Exit(0)).await?;break;},
+             e=output.recv()=>match e{
+                 Ok(Event::Output{session,data})if session==id=>write(&mut w,&Message::Output(data)).await?,
+                 Ok(Event::Exit{session,code})if session==id=>{write(&mut w,&Message::Exit(code)).await?;break},
+@@ -71,82 +652,1300 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
              },
          }}Ok(())
      }.await;
@@ -6105,24 +6934,27 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +    result.map(|_| ())
 +}
 +
-+async fn client_inner(
++pub async fn group_client(path: &Path, group: &str, terminal: u32) -> Result<(), String> {
++    client_group_inner(path,Some(terminal),None,Some(group.to_owned())).await.map(|_|())
++}
++
++async fn client_inner(path: &Path, session: Option<u32>, ssh: Option<ssh::Session>) -> Result<Option<serde_json::Value>, String> {
++    client_group_inner(path,session,ssh,None).await
++}
++
++async fn client_group_inner(
 +    path: &Path,
 +    session: Option<u32>,
 +    ssh: Option<ssh::Session>,
++    group: Option<String>,
 +) -> Result<Option<serde_json::Value>, String> {
 +    let mut socket = UnixStream::connect(path)
 +        .await
 +        .map_err(|_| "Terminal list is no longer available")?;
 +    let (c, r) = cli::size();
-+    write(
-+        &mut socket,
-+        &Message::Open {
-+            session,
-+            cols: c,
-+            rows: r,
-+        },
-+    )
-+    .await?;
++    let request=if let Some(name)=group {Message::AttachTerminal{name,terminal_id:session.ok_or("缺少终端编号 / Missing terminal id")?,cols:c,rows:r}}
++        else{Message::Open{session,cols:c,rows:r}};
++    write(&mut socket,&request).await?;
 +    let (id, scoped, owned) = match read(&mut socket).await? {
 +        Message::Ready(id) => (id, false, None),
 +        Message::ReadyScoped { session, owned } => (session, true, owned),
@@ -6493,7 +7325,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +                                .lock()
 +                                .unwrap()
 +                                .iter()
-+                                .map(|id| serde_json::json!({"session_id":id}))
++                                .map(|id| serde_json::json!({"session_id":id,"created_at_ms":u64::from(*id)*100,"state":"running","shell":"powershell"}))
 +                                .collect();
 +                            term::encode(
 +                                term::LIST_RESP,
@@ -6542,6 +7374,15 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +                _relay: relay,
 +                _host: host,
 +            }
++        }
++
++        /// Exchange a structured management/open request over real IPC framing.
++        async fn exchange(&self, request: Message) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<Result<(),String>>, Message) {
++            let (mut client,socket)=tokio::io::duplex(16384);
++            let task=tokio::spawn(serve(socket,self.terminal.clone(),self.opening.clone(),self.active.clone(),self.output.subscribe(),Some(self.registry.clone())));
++            write(&mut client,&request).await.unwrap();
++            let reply=read(&mut client).await.unwrap();
++            (client,task,reply)
 +        }
 +
 +        /// Simulate one local TTY using real asynchronous IPC frames.
@@ -6775,6 +7616,86 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +        .unwrap();
 +    }
 +
++    /// Session groups create independent terminals on the same peer. Closing
++    /// dev terminates only its members and their local attachments; build's
++    /// terminal remains interactive until it too is explicitly closed.
++    #[tokio::test]
++    async fn multiple_groups_each_manage_multiple_independent_terminals() {
++        tokio::time::timeout(std::time::Duration::from_secs(4),async {
++            use super::super::groups::Request as Group;
++            let fixture=ScopedFixture::tagged();
++            for name in ["dev","build"] {
++                let (_,task,reply)=fixture.exchange(Message::Group(Group::SessionNew{name:name.into()})).await;
++                assert!(matches!(reply,Message::GroupResult(value) if value["ok"]==true));
++                task.await.unwrap().unwrap();
++            }
++            assert!(fixture.trace.lock().unwrap().is_empty(),"group creation must not create a shell");
++            for (name,expected) in [("dev",9),("dev",10),("build",11),("build",12)] {
++                let (_,task,reply)=fixture.exchange(Message::Group(Group::TerminalNew{name:name.into()})).await;
++                assert!(matches!(reply,Message::GroupResult(value) if value["terminal_id"]==expected));
++                task.await.unwrap().unwrap();
++            }
++            let (_,task,reply)=fixture.exchange(Message::Group(Group::SessionList)).await;
++            assert!(matches!(reply,Message::GroupResult(value) if value.as_array().unwrap().len()==2 && value.as_array().unwrap().iter().all(|row|row["terminal_count"]==2)));
++            task.await.unwrap().unwrap();
++
++            let opens=fixture.trace.lock().unwrap().iter().filter(|(kind,_)|*kind==super::super::terminal::OPEN).count();
++            let (_,bad,reply)=fixture.exchange(Message::AttachTerminal{name:"dev".into(),terminal_id:11,cols:80,rows:24}).await;
++            assert!(matches!(reply,Message::Failure(_)));bad.await.unwrap().unwrap_err();
++            assert_eq!(fixture.trace.lock().unwrap().iter().filter(|(kind,_)|*kind==super::super::terminal::OPEN).count(),opens);
++            let (mut dev,dev_task,reply)=fixture.exchange(Message::AttachTerminal{name:"dev".into(),terminal_id:9,cols:80,rows:24}).await;
++            assert!(matches!(reply,Message::ReadyScoped{owned:None,..}));
++            let (mut build,build_task,reply)=fixture.exchange(Message::AttachTerminal{name:"build".into(),terminal_id:11,cols:80,rows:24}).await;
++            assert!(matches!(reply,Message::ReadyScoped{owned:None,..}));
++            let (_,task,reply)=fixture.exchange(Message::Group(Group::SessionClose{name:"dev".into()})).await;
++            assert!(matches!(reply,Message::GroupResult(value) if value["closed"]==serde_json::json!([9,10])));
++            task.await.unwrap().unwrap();
++            assert!(matches!(read(&mut dev).await.unwrap(),Message::Exit(0)));
++            assert!(matches!(read(&mut dev).await.unwrap(),Message::Closed));dev_task.await.unwrap().unwrap();
++            write(&mut build,&Message::Input(vec![1,0,255])).await.unwrap();
++            assert!(matches!(read(&mut build).await.unwrap(),Message::Output(bytes) if bytes==[1,0,255]));
++            assert_eq!(*fixture.remote.lock().unwrap(),std::collections::BTreeSet::from([7,11,12]));
++            let (_,task,reply)=fixture.exchange(Message::Group(Group::SessionClose{name:"build".into()})).await;
++            assert!(matches!(reply,Message::GroupResult(value) if value["ok"]==true));task.await.unwrap().unwrap();
++            assert!(matches!(read(&mut build).await.unwrap(),Message::Exit(0)));
++            assert!(matches!(read(&mut build).await.unwrap(),Message::Closed));build_task.await.unwrap().unwrap();
++            assert_eq!(*fixture.remote.lock().unwrap(),std::collections::BTreeSet::from([7]));
++            assert!(fixture.registry.groups.list().as_array().unwrap().is_empty());
++        }).await.unwrap();
++    }
++
++    /// Resolving a stale group reference cannot terminate a viewer attached to
++    /// the replacement process that happens to reuse its stable numeric id.
++    #[tokio::test]
++    async fn stale_group_resolution_does_not_stop_a_replacement_attachment() {
++        tokio::time::timeout(std::time::Duration::from_secs(3),async {
++            let fixture=ScopedFixture::tagged();
++            fixture.registry.groups.create("old").unwrap();
++            let token=fixture.registry.groups.identity("old").unwrap();
++            fixture.registry.groups.add("old",&token,7,111).unwrap();
++            // The fake current host's terminal 7 was created at 700, not 111.
++            let (mut client,client_task,ready)=fixture.open(Some(7)).await;
++            assert!(matches!(ready,Message::ReadyScoped{owned:None,..}));
++            let (_,task,reply)=fixture.exchange(Message::Group(super::super::groups::Request::SessionClose{name:"old".into()})).await;
++            assert!(matches!(reply,Message::GroupResult(value) if value["resolved"]==serde_json::json!([7]) && value["closed"]==serde_json::json!([])));
++            task.await.unwrap().unwrap();
++            write(&mut client,&Message::Input(vec![0,255])).await.unwrap();
++            assert!(matches!(read(&mut client).await.unwrap(),Message::Output(bytes) if bytes==[0,255]));
++            write(&mut client,&Message::Close).await.unwrap();
++            assert!(matches!(read(&mut client).await.unwrap(),Message::Closed));client_task.await.unwrap().unwrap();
++            assert_eq!(*fixture.remote.lock().unwrap(),std::collections::BTreeSet::from([7]));
++        }).await.unwrap();
++    }
++
++    /// An unknown session must fail before OPEN, leaving unrelated terminals.
++    #[tokio::test]
++    async fn grouped_terminal_creation_requires_an_existing_session() {
++        let fixture=ScopedFixture::tagged();
++        let (_,task,reply)=fixture.exchange(Message::Group(super::super::groups::Request::TerminalNew{name:"missing".into()})).await;
++        assert!(matches!(reply,Message::Failure(_)));task.await.unwrap().unwrap_err();
++        assert!(fixture.trace.lock().unwrap().is_empty());
++    }
++
 +    /// The existing-session route must send DETACH, preserving user work even
 +    /// when it shares the same broker as terminals created by another task.
 +    #[tokio::test]
@@ -7003,6 +7924,28 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..24b8e93107c41837c8f924e3351d35bd
 +        fn drop(&mut self) {
 +            let _ = std::fs::remove_dir_all(&self.0);
 +        }
++    }
++
++    /// Explicit connect pins an otherwise idle transport without allocating a
++    /// terminal. Disconnect still ends it and preserves preexisting shells.
++    #[tokio::test]
++    async fn explicit_connect_keeps_an_empty_connection_until_disconnect() {
++        tokio::time::timeout(std::time::Duration::from_secs(3),async {
++            let directory=SocketDirectory::new();let path=directory.0.join("tty");
++            let fixture=ScopedFixture::tagged();
++            let task=tokio::spawn(Server::at(&path).unwrap().run_headless_idle(fixture.terminal.clone(),fixture.output.clone(),fixture.registry.clone(),std::time::Duration::from_millis(20)));
++            let mut client=UnixStream::connect(&path).await.unwrap();
++            write(&mut client,&Message::Connect).await.unwrap();
++            assert!(matches!(read(&mut client).await.unwrap(),Message::Connected));drop(client);
++            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
++            assert!(!task.is_finished());
++            let mut client=UnixStream::connect(&path).await.unwrap();write(&mut client,&Message::Inspect).await.unwrap();
++            assert!(matches!(read(&mut client).await.unwrap(),Message::Snapshot(value) if value["explicit_connection"]==true));drop(client);
++            let mut client=UnixStream::connect(&path).await.unwrap();write(&mut client,&Message::Disconnect).await.unwrap();
++            assert!(matches!(read(&mut client).await.unwrap(),Message::Disconnected{cleanup_confirmed:true,..}));
++            task.await.unwrap().unwrap();
++            assert!(!fixture.trace.lock().unwrap().iter().any(|(kind,_)|*kind==super::super::terminal::OPEN));
++        }).await.unwrap();
 +    }
 +
 +    /// Disconnect and recovery refuse a live attachment without affecting I/O.
@@ -7618,7 +8561,7 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..4b87ed017ae3705880aa9a31484b9573
 +    server.await.unwrap();
 +}
 diff --git a/src/viewer_main.rs b/src/viewer_main.rs
-index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..8c3c1d4a185bced67eaf08bbfc70108f3cb04a5f 100644
+index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..286715edf610d28517f16c5b41df3a82e875dbd1 100644
 --- a/src/viewer_main.rs
 +++ b/src/viewer_main.rs
 @@ -2,6 +2,8 @@
@@ -7646,7 +8589,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..8c3c1d4a185bced67eaf08bbfc70108f
 -    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"terminal"|"terminal-local")){log::LevelFilter::Off}else{log::LevelFilter::Info};
 -    env_logger::Builder::new().filter_level(log::LevelFilter::Off).filter_module("uuremote_viewer",level).init();
 -    match run(&args).await {Ok(())=>{},Err(error)=>{eprintln!("{error}");std::process::exit(2)}}
-+    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"files-local"|"terminal-exec-local"|"terminal"|"terminal-local"|"terminal-ssh-local"|"terminal-route-local"|"device-list-json"|"terminal-list"|"terminal-kill"|"terminal-server")){log::LevelFilter::Off}else{log::LevelFilter::Info};
++    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"files-local"|"terminal-exec-local"|"terminal"|"terminal-local"|"terminal-group-local"|"terminal-ssh-local"|"terminal-route-local"|"device-list-json"|"terminal-list"|"terminal-kill"|"terminal-server")){log::LevelFilter::Off}else{log::LevelFilter::Info};
 +    let mut logger=env_logger::Builder::new();
 +    logger.filter_level(log::LevelFilter::Off).filter_module("uuremote_viewer",level);
 +    // Opt-in terminal diagnostics use an explicit module allowlist. Never enable
@@ -7749,7 +8692,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..8c3c1d4a185bced67eaf08bbfc70108f
          Some("devices-shape") if args.len()==2=> {
              let method=match args[1].as_str(){"GET"=>reqwest::Method::GET,"POST"=>reqwest::Method::POST,_=>return Err("Device list method must be GET or POST".into())};
              println!("{}",api()?.devices_shape(method).await.map_err(|e|e.to_string())?);
-@@ -63,11 +150,18 @@ async fn run(args:&[String])->Result<(),String> {
+@@ -63,11 +150,22 @@ async fn run(args:&[String])->Result<(),String> {
          }
          Some("power")=>power_command(args).await,
          Some("type")=>type_command(args).await,
@@ -7760,6 +8703,10 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..8c3c1d4a185bced67eaf08bbfc70108f
 +        Some("terminal-ssh-local") if args.len()==4 || args.len()==5 && args[4]=="--check"=>{
 +            viewer::tools::terminal_ipc::ssh_client(std::path::Path::new(&args[1]),std::path::Path::new(&args[2]),&args[3],args.len()==5).await
 +        },
++        Some("terminal-group-local") if args.len()==4=>{
++            let id=args[3].parse::<u32>().ok().filter(|id|*id!=0).ok_or("Invalid terminal id")?;
++            viewer::tools::terminal_ipc::group_client(std::path::Path::new(&args[1]),&args[2],id).await
++        },
          Some("terminal-local") if args.len()==2 || args.len()==3=>{
              let session=if args.len()==3{Some(args[2].parse::<u32>().ok().filter(|n|*n!=0).ok_or("Invalid terminal session id")?)}else{None};
              viewer::tools::terminal_ipc::client(std::path::Path::new(&args[1]),session).await
@@ -7769,7 +8716,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..8c3c1d4a185bced67eaf08bbfc70108f
          Some("assist") if args.len()==2=> {
              let code=viewer::assist::read_code(std::io::stdin().lock())?;
              desktop_command(&["connect".into(),args[1].clone(),"false".into(),"-".into(),"echo".into(),"legacy".into()],Some(code)).await.map_err(|e|crate::tr!("协助连接失败：{e}","Assistance connection failed: {e}"))
-@@ -218,7 +312,7 @@ mod cli_tests {
+@@ -218,7 +316,7 @@ mod cli_tests {
      use super::*;
      #[tokio::test]
      async fn invalid_commands_never_fall_through_to_login_or_host_service() {
@@ -7778,7 +8725,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..8c3c1d4a185bced67eaf08bbfc70108f
              assert!(run(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).await.is_err());
          }
      }
-@@ -256,9 +350,33 @@ mod cli_tests {
+@@ -256,9 +354,33 @@ mod cli_tests {
      }
  }
  
@@ -7813,7 +8760,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..8c3c1d4a185bced67eaf08bbfc70108f
      #[cfg(not(uu_gtk))] if args[0].ends_with("-ui"){return Err("Tool windows require the GTK build".into())}
      let ports=if args[0]=="portmap"{Some((args[2].parse::<u16>().map_err(|_|"Invalid local port")?,args[4].parse::<u16>().map_err(|_|"Invalid target port")?))}else{None};
      if ports.is_some_and(|(_,port)|port==0) || (args[0]=="portmap" && args[3].trim().is_empty()){return Err("Invalid forwarding target".into())}
-@@ -266,27 +384,98 @@ async fn tool_command(args:&[String])->Result<(),String>{
+@@ -266,27 +388,98 @@ async fn tool_command(args:&[String])->Result<(),String>{
      shape.capture_type=capture;shape.feature_flag.clear();
      if capture!=5{shape.decoders.clear();shape.display_modes.clear();shape.displays.clear();shape.codecs.clear();}
      let creds=credentials()?;let api=Api::new(auth::UUAuthClient::new(creds.clone()),auth::BASE_URL);

@@ -6,7 +6,7 @@ mod config;
 mod platform;
 mod process;
 
-use cli::{Action, CleanupMode, ExecInput, FileKind, Options};
+use cli::{Action, CleanupMode, ExecInput, FileKind, Options, SessionOperation, TerminalOperation};
 use config::{Config, Connection};
 use serde_json::{json, Value};
 use std::{
@@ -44,20 +44,43 @@ fn targets(config: &Config, json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn sessions(rows: &[Value], json: bool) {
+fn terminals(rows: &[Value], json: bool) {
     if json {
         println!("{}", json!(rows));
         return;
     }
-    println!("{:<14} {:<12} SHELL", "SESSION ID", "STATE");
+    println!("{:<14} {:<12} SHELL", "TERMINAL ID", "STATE");
     for row in rows {
         println!(
             "{:<14} {:<12} {}",
-            row["session_id"],
+            row.get("terminal_id").unwrap_or(&row["session_id"]),
             catalog::display(&row["state"]),
             catalog::display(&row["shell"])
         );
     }
+}
+
+fn session_groups(rows: &[Value], json_output: bool) {
+    if json_output {
+        println!("{}", json!(rows));
+        return;
+    }
+    println!("{:<20} {:<38} TERMINALS", "SESSION", "ID");
+    for row in rows {
+        println!(
+            "{:<20} {:<38} {}",
+            catalog::display(&row["name"]),
+            catalog::display(&row["id"]),
+            row["terminal_count"]
+        );
+    }
+}
+
+fn group_request(socket: &Path, request: Value) -> Result<Value, String> {
+    broker::request(socket, &json!({"Group":request}), Duration::from_secs(100))?
+        .get("GroupResult")
+        .cloned()
+        .ok_or_else(|| "后台未确认分组操作 / Group operation was not acknowledged".into())
 }
 
 fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> {
@@ -212,6 +235,10 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
     };
     let socket = broker::ensure(root, &route.device)?;
     match &options.action {
+        Action::Connect => broker::require_feature(&socket, "connection_session")?,
+        Action::Sessions | Action::Session(_) | Action::Terminal(_) => {
+            broker::require_feature(&socket, "session_groups")?
+        }
         Action::New => broker::require_feature(&socket, "session_create")?,
         Action::Exec(_) => broker::require_feature(&socket, "exec")?,
         Action::File(file) => broker::require_feature(
@@ -260,7 +287,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
                 .as_u64()
                 .and_then(|id| u32::try_from(id).ok())
                 .filter(|id| *id != 0)
-                .ok_or("新建会话未获确认 / Terminal creation was not acknowledged")?;
+                .ok_or("新建终端未获确认 / Terminal creation was not acknowledged")?;
             if options.json {
                 println!(
                     "{}",
@@ -271,18 +298,88 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
             }
             return Ok(());
         }
+        Action::Connect => {
+            let reply = broker::request(&socket, &json!("Connect"), Duration::from_secs(5))?;
+            if reply != json!("Connected") {
+                return Err("连接未获确认 / Connection was not acknowledged".into());
+            }
+            println!(
+                "{}",
+                json!({"connected":true,"target":route.name,"device_id":route.device})
+            );
+            return Ok(());
+        }
+        Action::Session(operation) => {
+            let request = match operation {
+                SessionOperation::New(name) => json!({"operation":"session_new","name":name}),
+                SessionOperation::Close(name) => json!({"operation":"session_close","name":name}),
+            };
+            let mut reply = group_request(&socket, request)?;
+            reply["target"] = json!(route.name);
+            println!("{reply}");
+            return Ok(());
+        }
         Action::Sessions => {
+            let reply = group_request(&socket, json!({"operation":"session_list"}))?;
+            let rows = reply.as_array().ok_or("Invalid session-group list reply")?;
+            session_groups(rows, options.json);
+            return Ok(());
+        }
+        Action::Terminal(operation) => match operation {
+            TerminalOperation::Attach { session, id } => {
+                command
+                    .arg("terminal-group-local")
+                    .arg(&socket)
+                    .arg(session)
+                    .arg(id.to_string());
+            }
+            TerminalOperation::New(name) => {
+                let mut reply =
+                    group_request(&socket, json!({"operation":"terminal_new","name":name}))?;
+                let id = reply["terminal_id"]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .filter(|id| *id != 0)
+                    .ok_or("新建终端未获确认 / Terminal creation was not acknowledged")?;
+                if options.json {
+                    reply["target"] = json!(route.name);
+                    println!("{reply}");
+                } else {
+                    println!("{id}");
+                }
+                return Ok(());
+            }
+            TerminalOperation::List(name) => {
+                let reply =
+                    group_request(&socket, json!({"operation":"terminal_list","name":name}))?;
+                terminals(
+                    reply.as_array().ok_or("Invalid terminal list reply")?,
+                    options.json,
+                );
+                return Ok(());
+            }
+            TerminalOperation::Close { session, ids } => {
+                let mut reply = group_request(
+                    &socket,
+                    json!({"operation":"terminal_close","name":session,"ids":ids}),
+                )?;
+                reply["target"] = json!(route.name);
+                println!("{reply}");
+                return Ok(());
+            }
+        },
+        Action::LegacySessions => {
             let reply = broker::request(&socket, &json!("List"), Duration::from_secs(40))?;
             let rows = reply["Sessions"]
                 .as_array()
-                .ok_or("Invalid session-list reply")?;
-            sessions(rows, options.json || options.legacy_terminal);
+                .ok_or("Invalid legacy terminal-list reply")?;
+            terminals(rows, options.json || options.legacy_terminal);
             return Ok(());
         }
         Action::Close(ids) => {
             let reply = broker::request(&socket, &json!({"Kill":ids}), Duration::from_secs(40))?;
             if reply.get("Killed") != Some(&json!(ids)) {
-                return Err("结束会话未获确认 / Session termination was not acknowledged".into());
+                return Err("结束终端未获确认 / Terminal termination was not acknowledged".into());
             }
             for id in ids {
                 println!("{}", json!({"killed":id}));
@@ -320,7 +417,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
             );
             return Ok(());
         }
-        Action::Connect => {
+        Action::LegacyConnect => {
             command.arg("terminal-local").arg(&socket);
         }
         Action::Devices
@@ -353,6 +450,7 @@ fn main() {
         let exec_json=options.json&&matches!(options.action,Action::Exec(_));
         let file_json=options.json&&matches!(options.action,Action::File(_));
         let create_json=options.json&&options.action==Action::New;
+        let group_json=options.json&&matches!(options.action,Action::Connect|Action::Session(_)|Action::Terminal(_)|Action::Sessions);
         let exec_target=options.target.clone();
         let check = matches!(options.action, Action::Check);
         let result = (|| {
@@ -382,6 +480,10 @@ fn main() {
         }else if create_json {
             if let Err(error)=&result {
                 println!("{}",json!({"ok":false,"target":exec_target,"session_id":null,"error":error}));
+            }
+        }else if group_json {
+            if let Err(error)=&result {
+                println!("{}",json!({"ok":false,"target":exec_target,"error":error}));
             }
         }else if check {
             if let Err(error) = &result {

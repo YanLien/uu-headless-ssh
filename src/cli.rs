@@ -13,13 +13,16 @@ pub const HELP: &str = "uu — 通过 UU 连接远端终端 / Remote terminals o
   uu login                            本机首次登录 / Sign in on this controller\n\
   uu devices [--json]                 查看 UU 设备 / Discover UU devices\n\
   uu targets [--json]                 查看命名目标 / Show configured destinations\n\
-  uu connect [TARGET]                 新建并接入临时会话 / Open a temporary terminal session\n\
-  uu new [TARGET] [--json]            新建并保留终端会话 / Create a persistent terminal session\n\
-  uu sessions [TARGET]                查看终端会话 / List terminal sessions\n\
-  uu attach TARGET SESSION            接回终端会话 / Attach to a terminal session\n\
-  uu close TARGET SESSION...          关闭终端会话 / Close terminal sessions\n\
+  uu connect [TARGET] [--json]       建立 UU 连接 / Establish a UU connection\n\
+  uu session new TARGET NAME        新建会话分组 / Create a session group\n\
+  uu sessions [TARGET] [--json]      列出会话分组 / List session groups\n\
+  uu session close TARGET NAME      结束会话及其终端 / Close a session and its terminals\n\
+  uu terminal new TARGET SESSION    在会话中新建终端 / Create a terminal in a session\n\
+  uu terminal list TARGET SESSION   列出会话中的终端 / List terminals in a session\n\
+  uu terminal attach TARGET SESSION ID  接入终端 / Attach to a terminal\n\
+  uu terminal close TARGET SESSION ID... 结束指定终端 / Close terminals\n\
   uu disconnect [TARGET]             关闭空闲共享连接 / Close an idle shared connection\n\
-  uu cleanup [TARGET]                补清确认归属的残留会话 / Recover owned orphaned sessions\n\
+  uu cleanup [TARGET]                清理确认归属的临时终端残留 / Recover owned orphaned terminals\n\
   uu cleanup [TARGET] --list         离线查看清理记录 / Inspect local cleanup records\n\
   uu cleanup TARGET --forget RECORD  忘记指定本地记录 / Forget a reviewed local record\n\
   uu status [TARGET] [--json]         本机连接状态 / Inspect local connection\n\
@@ -28,11 +31,20 @@ pub const HELP: &str = "uu — 通过 UU 连接远端终端 / Remote terminals o
 TARGET 可以是配置别名或 UU 设备 ID；省略时使用默认目标。\n\
 TARGET is a configured alias or UU device ID; omitted targets use the default.\n\
 全局选项 / Global options: --config PATH, --help, --version\n\
-Ctrl+] 退出当前终端客户端，按会话归属清理 / Leave the terminal client; cleanup follows session ownership.";
+Ctrl+] 分离已接入的保留终端 / Detach from an existing persistent terminal.\n\
+旧入口 new/attach/close/list/terminal 保持兼容，操作未分组的终端 / Legacy flat terminal commands remain compatible.";
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Connect,
+
+    LegacyConnect,
+
+    LegacySessions,
+
+    Session(SessionOperation),
+
+    Terminal(TerminalOperation),
 
     New,
 
@@ -61,6 +73,38 @@ pub enum Action {
     Exec(ExecOptions),
 
     File(FileOptions),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum SessionOperation {
+    New(String),
+
+    Close(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum TerminalOperation {
+    New(String),
+
+    List(String),
+
+    Attach { session: String, id: u32 },
+
+    Close { session: String, ids: Vec<u32> },
+}
+
+fn group(value: &str) -> Result<String, String> {
+    if value.is_empty()
+        || value.len() > 96
+        || value == "."
+        || value == ".."
+        || !value
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_.".contains(c))
+    {
+        return Err("会话名称无效 / Invalid session name".into());
+    }
+    Ok(value.into())
 }
 
 #[derive(Debug, PartialEq)]
@@ -131,12 +175,12 @@ pub struct Options {
     pub legacy_terminal: bool,
 }
 
-fn session(value: &str) -> Result<u32, String> {
+fn terminal_id(value: &str) -> Result<u32, String> {
     value
         .parse::<u32>()
         .ok()
         .filter(|id| *id != 0)
-        .ok_or_else(|| "会话 ID 无效 / Invalid session ID".into())
+        .ok_or_else(|| "终端 ID 无效 / Invalid terminal ID".into())
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -209,15 +253,25 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         ["disconnect", target] => (Action::Disconnect, Some((*target).into())),
         ["devices"] => (Action::Devices, None),
         ["targets"] => (Action::Targets, None),
+        ["session","new",target,name] => (Action::Session(SessionOperation::New(group(name)?)),Some((*target).into())),
+        ["session","list"] => (Action::Sessions,None),
+        ["session","list",target] => (Action::Sessions,Some((*target).into())),
+        ["session","close",target,name] => (Action::Session(SessionOperation::Close(group(name)?)),Some((*target).into())),
+        ["terminal","new",target,name] => (Action::Terminal(TerminalOperation::New(group(name)?)),Some((*target).into())),
+        ["terminal","list",target,name] => (Action::Terminal(TerminalOperation::List(group(name)?)),Some((*target).into())),
+        ["terminal","attach",target,name,id] => (Action::Terminal(TerminalOperation::Attach{session:group(name)?,id:terminal_id(id)?}),Some((*target).into())),
+        ["terminal","close",target,name,ids @ ..] if !ids.is_empty() && ids.len()<=128 =>
+            (Action::Terminal(TerminalOperation::Close{session:group(name)?,ids:ids.iter().map(|id|terminal_id(id)).collect::<Result<_,_>>()?}),Some((*target).into())),
         ["new"] => (Action::New, None),
         ["new", target] => (Action::New, Some((*target).to_owned())),
         ["connect"] => (Action::Connect, None),
         ["connect", target] => (Action::Connect, Some((*target).to_owned())),
-        ["sessions"] | ["list"] | ["terminal", "--list"] => (Action::Sessions, None),
+        ["sessions"] => (Action::Sessions, None),
+        ["list"] | ["terminal", "--list"] => (Action::LegacySessions,None),
         ["sessions", target] => (Action::Sessions, Some((*target).to_owned())),
-        ["attach", target, id] => (Action::Attach(session(id)?), Some((*target).to_owned())),
+        ["attach", target, id] => (Action::Attach(terminal_id(id)?), Some((*target).to_owned())),
         ["close", target, ids @ ..] if !ids.is_empty() && ids.len() <= 128 => (
-            Action::Close(ids.iter().map(|id| session(id)).collect::<Result<_, _>>()?),
+            Action::Close(ids.iter().map(|id| terminal_id(id)).collect::<Result<_, _>>()?),
             Some((*target).to_owned()),
         ),
         ["status"] => (Action::Status, None),
@@ -226,13 +280,13 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         ["connections"] => (Action::Connections, None),
         ["check"] => (Action::Check, None),
         ["check", target] => (Action::Check, Some((*target).to_owned())),
-        ["terminal"] => (Action::Connect, None),
-        ["terminal", "--session", id] => (Action::Attach(session(id)?), None),
+        ["terminal"] => (Action::LegacyConnect, None),
+        ["terminal", "--session", id] => (Action::Attach(terminal_id(id)?), None),
         ["kill", ids @ ..] | ["terminal", "--kill", ids @ ..]
             if !ids.is_empty() && ids.len() <= 128 =>
         {
             (
-                Action::Close(ids.iter().map(|id| session(id)).collect::<Result<_, _>>()?),
+                Action::Close(ids.iter().map(|id| terminal_id(id)).collect::<Result<_, _>>()?),
                 None,
             )
         }
@@ -256,6 +310,14 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                     | Action::Targets
                     | Action::New
                     | Action::Sessions
+                    | Action::LegacySessions
+                    | Action::Connect
+                    | Action::Session(_)
+                    | Action::Terminal(
+                        TerminalOperation::New(_)
+                            | TerminalOperation::List(_)
+                            | TerminalOperation::Close { .. }
+                    )
                     | Action::Cleanup(_)
                     | Action::Status
                     | Action::Connections
@@ -492,7 +554,7 @@ mod tests {
             vec!["attach", "pc", "4294967296"],
             vec!["connect", "pc", "extra"],
             vec!["connect", "pc", "--device", "aaaaaaaaaaaaaaaa"],
-            vec!["connect", "--json"],
+            vec!["terminal", "attach", "pc", "dev", "7", "--json"],
             vec!["--config"],
             vec!["devices", "--json", "--json"],
             vec!["ssh", "--device", "a", "--device", "b"],
@@ -500,6 +562,42 @@ mod tests {
             vec!["cleanup", "pc", "--list", "extra"],
         ] {
             assert!(parse(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).is_err());
+        }
+    }
+
+    /// Names select a logical session independently of target and terminal id.
+    #[test]
+    fn session_and_terminal_layers_keep_their_own_selectors() {
+        let options = parse(&["session", "new", "pc", "dev", "--json"].map(str::to_owned)).unwrap();
+        assert_eq!(options.target.as_deref(), Some("pc"));
+        assert_eq!(
+            options.action,
+            Action::Session(SessionOperation::New("dev".into()))
+        );
+        let options =
+            parse(&["terminal", "attach", "pc", "dev", "2147483650"].map(str::to_owned)).unwrap();
+        assert_eq!(
+            options.action,
+            Action::Terminal(TerminalOperation::Attach {
+                session: "dev".into(),
+                id: 2147483650
+            })
+        );
+        let options = parse(&["connect", "pc", "--json"].map(str::to_owned)).unwrap();
+        assert_eq!(options.action, Action::Connect);
+        assert!(options.json);
+        for words in [
+            vec!["session", "new", "pc", "../dev"],
+            vec!["terminal", "new", "pc"],
+            vec!["terminal", "close", "pc", "dev", "0"],
+        ] {
+            assert!(parse(
+                &words
+                    .iter()
+                    .map(|word| word.to_string())
+                    .collect::<Vec<_>>()
+            )
+            .is_err());
         }
     }
 

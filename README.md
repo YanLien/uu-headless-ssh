@@ -1,17 +1,21 @@
 # uu-headless
 
-连接固定为 **本机 → UU → 目标设备的终端**，使用统一的 `uu connect` 入口。每个目标保存它自己的 UU 设备 ID。
+连接固定为 **本机 → UU → 目标设备**。一条连接下可以建立多个 session，每个 session 再管理多个独立终端。每个目标保存它自己的 UU 设备 ID。
 
 **控制端已实现 macOS 和 Linux，Windows 控制端尚未适配。** 两种控制端沿用同一套命令，选择提供 UU 终端能力的被控设备；Linux 直接目标使用其自己的 UU 设备 ID。
 
 ```sh
-uu devices                 # 获取设备名称、ID、在线状态
-uu connect DEVICE_ID       # 直接进入该设备的终端
-uu targets                 # 查看配置好的目标
-uu connect office          # 用目标别名连接
+uu devices                              # 获取设备 ID
+uu connect windows                      # 建立连接，不创建 PowerShell
+uu session new windows dev              # 新建一个 session
+uu terminal new windows dev             # 在 dev 中创建终端，返回终端 ID
+uu terminal new windows dev             # 再创建一个独立终端
+uu terminal attach windows dev TERMINAL_ID
 ```
 
-统一说法：**目标**是设备，**连接**负责到达该设备，**终端会话**是在设备上运行的 PowerShell / Shell。**传输通道**由后台管理，不作为用户操作对象。详细定义见 [设计文档的统一术语](DESIGN.md#统一术语)。
+示例中的 `windows` 是目标别名，也可替换为 UU 设备 ID。
+
+统一层次：**目标 → UU 连接 → 多个 session → 每个 session 下多个终端**。session 是有名称的管理分组；终端才是实际运行 PowerShell / Shell 的环境。传输通道由后台管理。详细定义见[设计文档](DESIGN.md#统一术语)。
 
 完整设计见 [DESIGN.md](DESIGN.md)。
 
@@ -36,7 +40,7 @@ uu devices
 uu devices --json
 ```
 
-设备 ID 来自已登录 UU 账号的设备列表，显示在 `DEVICE ID` 列。它不是终端会话的 `session_id`。查询只使用只读设备 API，不建立远控连接、加入房间或创建 PowerShell。输出不包含登录令牌。
+设备 ID 来自已登录 UU 账号的设备列表，显示在 `DEVICE ID` 列。设备 ID、session 分组名称、终端 ID 是不同的选择条件。查询只使用只读设备 API，不建立远控连接、加入房间或创建 PowerShell。输出不包含登录令牌。
 
 拿到 ID 后直接连接：
 
@@ -44,7 +48,7 @@ uu devices --json
 uu connect DEVICE_ID
 ```
 
-设备需在线并提供 UU 终端服务。Windows 通常进入 PowerShell。Linux 需运行支持 UU 终端协议的被控端，例如本项目上游的非官方 Linux 被控端；连接后使用其默认 Shell。直接 Linux 链路尚未在用户设备上验证。
+设备需在线并提供 UU 终端服务。`connect` 只建立连接，之后由 `terminal new` 创建终端。Windows 默认创建 PowerShell；Linux 需运行支持 UU 终端协议的被控端，例如本项目上游的非官方 Linux 被控端，创建终端时使用其默认 Shell。直接 Linux 链路尚未在用户设备上验证。
 
 ## 无本地终端的命令执行
 
@@ -93,7 +97,7 @@ uu connections --json
 
 `status` 返回指定目标使用的本机连接快照，`connections` 枚举本用户的后台。两者不读取登录、不加入信令房间、不新建 Shell，不创建运行目录或锁文件，也不会通过持续轮询延长空闲连接寿命。
 
-快照包含 `state`、`uptime_seconds`、`local_clients`、`terminal_sessions`、`cleanup_records`、`orphan_records` 与文件传输的 `busy` / `usable`。会话只显示编号、归属及是否正在清理，不包含命令、输出或登录信息。`local_clients` 是当时使用后台的本地请求数，不能当作终端会话数量。`terminal_sessions` 是本后台登记的终端会话与清理状态；`uu sessions` 则查询目标的会话清单。诊断字段 `wire_session_id` 是终端数据包的内部地址，用户操作会话应使用清单中的 `session_id`。
+快照包含 `state`、`uptime_seconds`、`local_clients`、`sessions`、`terminal_sessions`、`cleanup_records`、`orphan_records` 与文件传输状态。`sessions` 是命名分组，`terminal_sessions` 是兼容保留的活跃终端与清理字段；`explicit_connection` 表示显式保持连接。数据只包含身份、数量和状态，不包含命令、输出或登录信息。`local_clients` 是当前本地请求数，不等于分组或终端数。`wire_session_id` 是内部传输编号，新接口操作终端使用 `terminal_id`。
 
 `stopped` 表示未发现可用后台，`starting_or_closing` 表示设备锁占用但 socket 尚不可用，`running_status_unavailable` 表示后台仍持锁但无法取得兼容快照。遗留 socket 单独标记 `stale_socket`，查询不删除它。旧后台不支持新操作时会在创建任务前拒绝，提示先结束本地任务并断开空闲连接。
 
@@ -137,8 +141,8 @@ Windows 和 Linux 均已在 UU 账号中上线时，分别保存它们自己的�
 ```
 
 ```sh
-uu connect windows          # Mac → UU → Windows PowerShell
-uu connect linux            # Mac → UU → Linux Shell
+uu connect windows          # Mac → UU → Windows 连接
+uu connect linux            # Mac → UU → Linux 连接
 ```
 
 Linux 必须运行支持 UU 终端协议的被控端并在账号中可见。只存在 SSH 地址的 Linux 不能直接作为 UU 设备连接。
@@ -147,35 +151,40 @@ Linux 必须运行支持 UU 终端协议的被控端并在账号中可见。只�
 
 `uu login` 给运行本程序的控制端登录。要从 Mac 进入 Linux Shell，Linux 还需要运行支持 UU 终端协议的被控服务并在账号中上线；只安装本项目控制端或只完成登录还不能接收连接。当前账号尚未发现可直连的 Linux 目标，所以这里的 `linux` 示例需要填写真正上线的 Linux UU 设备 ID 后才能使用。
 
-## 多终端与会话清理
+## 多 session 与终端管理
 
-设计上，同一目标复用一条逻辑 UU 连接，多个终端会话各自运行独立的 Shell 主进程及子进程。传输通道与终端会话数量不要求一一对应。
-
-新建终端使用不同的传输编号，同一目标的多个 Ghostty 窗口复用一个连接后台。传输编号只用于输入输出分流，远端稳定会话 ID 用于接回和关闭，清理不会把两者混用。旧被控端如果仍返回共享编号 `0`，后台继续拒绝第二个终端，避免混流。协议关系与验证范围见[多会话说明](docs/terminal-multiplexing.md)。
-
-`uu new` 类似 UU App 的“新建会话”：创建后保留在目标设备上，打印稳定会话 ID，不要求本地交互终端，也不自动进入该会话。`uu attach` 接回它；退出本地客户端只分离连接，之后可以再次接回。只有 `uu close` 或在远端 Shell 中执行 `exit` 才会结束这个会话。
+`connect` 建立并复用到目标的连接，不创建 Shell；`session` 管理命名分组；`terminal` 管理各组内的 PowerShell / Shell。新建 session 不会创建终端，一个 session 可以有零个、一个或多个终端。
 
 ```sh
-uu new office                        # 新建并保留会话，输出 SESSION_ID
-uu new office --json
-uu sessions office                   # 查看现有会话，不新建 Shell
-uu sessions office --json
-uu attach office SESSION_ID          # 接入已有会话
-uu close office SESSION_ID           # 结束指定会话及其中的程序
-uu disconnect office                 # 主动关闭空闲共享连接
+uu connect windows
+uu session new windows dev
+uu session new windows build
+uu terminal new windows dev             # 第一个 PowerShell，返回 ID
+uu terminal new windows dev             # 第二个 PowerShell，返回另一个 ID
+uu terminal new windows build           # build 里的独立终端
+uu sessions windows                     # 列出 dev / build 及各自的终端数
+uu terminal list windows dev            # 只看 dev 的终端
+uu terminal attach windows dev TERMINAL_ID
+uu terminal close windows dev TERMINAL_ID  # 只结束指定终端
+uu session close windows dev            # 结束 dev 及其全部终端，保留 build
+uu disconnect windows                   # 关闭空闲连接，保留其他 session 和终端
 ```
 
-默认新建的会话属于本次调用。退出、Ctrl+] 或本地窗口关闭时尝试清理并等待确认。接入已有会话时，断开只分离连接，保留远端程序；在远端输入 `exit` 会结束它。
+分组由当前控制端保存，按目标、账号和控制端身份隔离，断开连接或重启后台不会丢失。它们不会自动同步到另一台控制端；UU App 本身仍显示各个真实终端。工具不会把已有的、未分组终端自动归入某个 session。
 
-这里的默认新建指 `uu connect` 的临时会话。显式 `uu new` 成功后，自动清理记录已解除，会话在后台空闲断开或控制端重启后仍保留。两种用法可以共用同一连接，并发运行；保留的会话需要你主动结束。`uu new --json` 成功返回 `ok`、`target`、`session_id`、`persistent: true`，失败返回 `ok: false`、`session_id: null` 和 `error`。
+`terminal new` 创建的是保留终端，默认输出稳定终端 ID；`--json` 包含 `terminal_id` 和 session 名称。`terminal attach` 接入已有终端，按 **Ctrl+]** 或关闭本地窗口只分离，远端程序继续运行；在远端输入 `exit` 会结束该 Shell。单独关闭终端不会删除所属 session。
 
-后台按需建立，最后一个本地客户端离开后空闲约 10 秒自动退出。`disconnect` 可提前退出空闲后台；有客户端正在使用、握手或清理时会拒绝断开。它不会为了关闭连接而启动新连接。删除连接不会解绑 UU 设备或改动目标配置。
+`session close` 只处理该组登记的终端：核对远端 ID 和创建时间后逐个关闭，已消失或编号被复用的记录只解除关联，不结束替代进程。关闭组内正在接入的终端会让对应本地客户端退出，其他组的客户端继续工作。中途失败保留未完成的分组记录，可以核对后重试。
 
-自动清理只处理确认归本次调用所有的会话。网络不可达或归属不明时报告未确认的清理与已知 ID，不猜测删除其他会话。先用 `sessions` 核对，再明确 `close` 要结束的 ID。不要把交互输出重定向到日志中保存。
+显式 `connect` 会保持空闲连接，直到 `disconnect` 或传输失效。其他命令隐式建立的连接仍在最后一个客户端离开后空闲约 10 秒退出。`disconnect` 有活跃客户端时拒绝执行；它不删除保留的 session 或终端。
+
+同一目标的终端复用一个信令连接和 WebRTC peer，各自使用不同传输编号。远端稳定终端 ID 和传输编号分开维护；旧被控端如果仍返回共享编号 `0`，继续拒绝第二个活跃终端，避免混流。详细协议和验证范围见[会话与终端说明](docs/terminal-multiplexing.md)。
+
+旧 `new / attach / close / list / terminal` 平面入口保留兼容，操作未分组的终端；旧 JSON 中的 `session_id` 对应远端终端 ID。`uu sessions` 现在列出命名分组，旧原生终端清单可用 `uu list --device DEVICE_ID` 查看。推荐新脚本使用分层命令。
 
 ## 异常中断后的恢复清理
 
-创建新会话前持久保存清理意图，获得会话 ID 和创建时间后补全记录。正常清理确认后移除记录；后台崩溃或机器重启后，记录仍会保留。下一次 `connect` 新建会话之前，自动检查旧记录并补清匹配的残留。`sessions` 和直接目标的 `check` 不触发这轮自动删除。
+新建远端终端前持久保存清理意图，确认稳定终端 ID 和创建时间后补全记录。临时终端正常清理，或保留终端完成交付后解除对应责任。后台崩溃或机器重启后，未完成的记录仍会保留；下一次新建终端之前自动核对并补清匹配残留。`connect`、`sessions` 和直接目标的 `check` 不触发这轮自动删除。
 
 ```sh
 uu cleanup office --list             # 离线查看本地记录，不登录、不连接 UU
@@ -202,7 +211,7 @@ uu check linux
 
 检查输出 JSON，查询所选 UU 设备的终端服务与会话清单，不创建远端 Shell，`kind` 为 `terminal-service`。
 
-同一设备的本地客户端共享连接，终端会话的并发能力取决于被控端地址适配。同一登录身份的不同 UU 设备并发仍可能互相释放信令连接，因此程序会阻止竞争后台启动。macOS 上官方 UU 已有远控或无法确认其连接状态时，不会另启后台。Linux 上发现同用户的其他 `uuremote-server` / `uuremote-viewer` 进程时拒绝新建后台，避免复用其登录身份造成冲突；同一设备的现有共享后台可以继续复用。设备发现命令仍可独立查询。
+同一设备的本地客户端共享连接，终端并发能力取决于被控端地址适配。跨设备并发尚未验证，程序保留本机身份连接锁，阻止未经验证的竞争后台启动。macOS 上官方 UU 已有远控或无法确认其连接状态时，不会另启后台。Linux 上发现同用户的其他 `uuremote-server` / `uuremote-viewer` 进程时拒绝新建后台，避免复用其登录身份造成冲突；同一设备的现有共享后台可以继续复用。设备发现命令仍可独立查询。
 
 ## 实现与验证
 

@@ -1,6 +1,6 @@
 # uu-headless
 
-目标是让支持相应能力的设备通过 UU 互相连接，使用统一的 `uu connect` 入口访问远端终端。
+连接固定为 **本机 → UU → 目标设备的终端**，使用统一的 `uu connect` 入口。每个目标保存它自己的 UU 设备 ID。
 
 **控制端已实现 macOS 和 Linux，Windows 控制端尚未适配。** 两种控制端沿用同一套命令，选择提供 UU 终端能力的被控设备；Linux 直接目标使用其自己的 UU 设备 ID。
 
@@ -25,7 +25,7 @@ python3 scripts/build.py --install
 
 默认构建 release 优化版本，在 `~/.local/bin/uu` 安装短入口。该目录需要在 `PATH` 中。已有同名第三方命令时安装会停止，不替换它；也可以直接用仓库内 `./bin/uu`。
 
-macOS 默认复用官方 App 的本机登录；`uu login` 会只读检查该登录是否可用。Linux 可在自己的交互终端运行 `uu login`，用 UU 手机 App 扫码并确认，凭据仅保存到本机私有登录文件。程序不打开图形窗口、不探测屏幕，也不向重定向输出展示登录码。Linux 默认读取 `$XDG_CONFIG_HOME/uuremote/config.json`，未设置 XDG 路径时读取 `~/.config/uuremote/config.json`。已有兼容客户端的本机登录可直接复用；目标路线的 `config.json` 与登录文件用途不同。
+macOS 默认复用官方 App 的本机登录；`uu login` 会只读检查该登录是否可用。Linux 可在自己的交互终端运行 `uu login`，用 UU 手机 App 扫码并确认，凭据仅保存到本机私有登录文件。程序不打开图形窗口、不探测屏幕，也不向重定向输出展示登录码。Linux 默认读取 `$XDG_CONFIG_HOME/uuremote/config.json`，未设置 XDG 路径时读取 `~/.config/uuremote/config.json`。已有兼容客户端的本机登录可直接复用；目标别名的 `config.json` 与登录文件用途不同。
 
 也可以用 `UU_HEADLESS_AUTH_CONFIG=/path/to/auth.json` 指向本机现有登录。文件必须属于当前用户、不可为符号链接、权限为 `600`，包含 `user_id`、`device_id`、`client_id`、`token`、`csrf` 字符串，`system_id` 可缺省。程序只读取，不复制凭据，也不输出令牌。
 
@@ -52,10 +52,9 @@ Codex、脚本和 CI 可以使用 `exec`，本机不需要分配 PTY，也不操
 uu exec windows --command 'Get-Date' --json
 uu exec windows --timeout 30 -- cmd /d /c ver
 printf 'uname -s; exit 7\n' | uu exec linux --stdin --json
-uu exec linux-via-windows --command 'id -un' --json
 ```
 
-`-- PROGRAM ARGS...` 保留各参数，`--command SCRIPT` 使用目标 Shell，`--stdin` 从管道读取脚本（默认输入方式）。交互终端中请显式传 `--command`。可用 `--cwd PATH` 设置工作目录；Shell 默认从远端识别，必要时指定 `--shell sh|powershell|pwsh|cmd`。经 Windows 的 SSH 路线在 Windows 发起 SSH，目标脚本使用 POSIX Shell。
+`-- PROGRAM ARGS...` 保留各参数，`--command SCRIPT` 使用目标 Shell，`--stdin` 从管道读取脚本（默认输入方式）。交互终端中请显式传 `--command`。可用 `--cwd PATH` 设置工作目录；Shell 默认从远端识别，必要时指定 `--shell sh|powershell|pwsh|cmd`。
 
 默认超时 60 秒，`--timeout` 范围为 1–86400 秒。远端正常完成时保留 0–255 退出码，超时为 124，收到 SIGINT / SIGTERM / SIGHUP 后取消为 130。只有会话清理确认后才返回成功；清理未确认时退出 1，并在 JSON 中标记 `cleanup_confirmed:false`。创建前失败的 `exit_code` 为 `null`。
 
@@ -75,9 +74,9 @@ uu rm windows 'C:\Users\Public\Downloads\archive.tar'
 uu put linux ./archive.tar /home/user/archive.tar
 ```
 
-这些命令都要求明确的目标与路径，支持 `--json` 和 `--timeout SECONDS`（默认 300 秒）。带空格的路径加引号；`--` 后的路径按原样处理。当前 `put` / `get` / `rm` 限定单文件，`rm` 不递归删除目录；目标需要提供 UU 文件协议；SSH 跳板路线尚未接入文件传输。
+这些命令都要求明确的目标与路径，支持 `--json` 和 `--timeout SECONDS`（默认 300 秒）。带空格的路径加引号；`--` 后的路径按原样处理。当前 `put` / `get` / `rm` 限定单文件，`rm` 不递归删除目录；目标需要提供 UU 文件协议。
 
-文件权限由远端 UU 文件服务决定；后续用 Shell 或 scp 读取时还需要对应 Shell 用户有权限，Windows 中转可选择该用户的临时目录。
+文件权限由远端 UU 文件服务决定；在目标 Shell 中操作该文件还需要对应用户有权限。
 
 已有目标拒绝覆盖。下载在同目录的私有暂存位置接收，完成后独占发布；其他进程在传输期间新建的目标文件也会保留。上传先查询远端目录，发现同名文件即拒绝；远端协议缺少原子独占创建，因此远端的同时写入仍存在竞态。
 
@@ -90,7 +89,7 @@ uu status windows --json
 uu connections --json
 ```
 
-`status` 返回指定目标使用的本机连接快照，`connections` 枚举本用户的后台。两者不读取登录、不加入信令房间、不新建 Shell，不创建运行目录或锁文件，也不会通过持续轮询延长空闲连接寿命。SSH 别名显示其 UU 跳板后台的状态。
+`status` 返回指定目标使用的本机连接快照，`connections` 枚举本用户的后台。两者不读取登录、不加入信令房间、不新建 Shell，不创建运行目录或锁文件，也不会通过持续轮询延长空闲连接寿命。
 
 快照包含 `state`、`uptime_seconds`、`local_clients`、`terminal_sessions`、`cleanup_records`、`orphan_records` 与文件通道的 `busy` / `usable`。会话只显示编号、归属及是否正在清理，不包含命令、输出或登录信息。`local_clients` 是当时的本地请求数，不是远端官方客户端清单。
 
@@ -142,30 +141,9 @@ uu connect linux            # Mac → UU → Linux Shell
 
 Linux 必须运行支持 UU 终端协议的被控端并在账号中可见。只存在 SSH 地址的 Linux 不能直接作为 UU 设备连接。
 
-旧的 Windows SSH 跳板仍可通过明确命名的兼容路线使用：
+目标配置仅接受 `device_id`。旧 `via` / `ssh` 目标和 `uu ssh` 入口已移除。旧平面配置中的 `uu_device_id` 仍映射为一个直接 Windows 目标，其他 SSH 字段不生成目标。Python `connect.py` 转发到直接连接，`--check` 转发到终端服务检查。
 
-```json
-{
-  "version": 2,
-  "default": "windows",
-  "targets": {
-    "windows": { "device_id": "YOUR_UU_DEVICE_ID" },
-    "linux-via-windows": {
-      "via": "windows",
-      "ssh": { "host": "192.0.2.10", "user": "linuxuser", "port": 22 }
-    }
-  }
-}
-```
-
-```sh
-uu connect windows
-uu connect linux-via-windows
-```
-
-第二个目标仍走 **本机 → UU → Windows → SSH → Linux**。当前跳板适配 Windows PowerShell，SSH 认证及可信主机密钥需要在 Windows 上配置。连接启用 `BatchMode=yes` 和 `StrictHostKeyChecking=yes`。本机不会绕过指定 UU 路线直连 Linux。
-
-旧平面配置不必改写：程序自动将它解释为 `windows` 和可选的 `linux-via-windows` 目标；不会把旧跳板隐式绑定到 `linux` 名称。原来的 Python 入口及 `uu-headless ssh` 等命令继续兼容。
+`uu login` 给运行本程序的控制端登录。要从 Mac 进入 Linux Shell，Linux 还需要运行支持 UU 终端协议的被控服务并在账号中上线；只安装本项目控制端或只完成登录还不能接收连接。当前账号尚未发现可直连的 Linux 目标，所以这里的 `linux` 示例需要填写真正上线的 Linux UU 设备 ID 后才能使用。
 
 ## 多终端与会话清理
 
@@ -212,7 +190,7 @@ uu check office
 uu check linux
 ```
 
-检查输出 JSON：直接目标检查终端服务与会话查询，不创建远端 Shell；经 Windows 跳转的 Linux 目标创建一次临时终端，验证 `hostname`、`id -un`、`uname -s`，清理确认后才报告成功。输出的 `kind` 明确区分两种检查。
+检查输出 JSON，查询所选 UU 设备的终端服务与会话清单，不创建远端 Shell，`kind` 为 `terminal-service`。
 
 同一设备支持多个本地窗口。同一登录身份的不同 UU 设备并发仍可能互相释放信令连接，因此程序会阻止竞争后台启动。macOS 上官方 UU 已有远控或无法确认其连接状态时，不会另启后台。Linux 上发现同用户的其他 `uuremote-server` / `uuremote-viewer` 进程时拒绝新建后台，避免复用其登录身份造成冲突；同一设备的现有共享后台可以继续复用。设备发现命令仍可独立查询。
 
@@ -220,7 +198,7 @@ uu check linux
 
 | 代码 | 作用 |
 | --- | --- |
-| `src/cli.rs`、`src/config.rs` | 公共命令、目标与路线解析 |
+| `src/cli.rs`、`src/config.rs` | 公共命令、直接目标解析 |
 | `src/broker.rs` | 共享后台、启动锁、账号连接锁与主动断开 |
 | `src/catalog.rs` | 只读设备发现与显示 |
 | `src/platform.rs` | 本机登录来源、运行目录和连接共存检查 |
@@ -228,7 +206,7 @@ uu check linux
 | `scripts/build.py` | 固定上游、应用补丁、release 构建和短命令安装 |
 | `macos-headless.patch` | Rust 协议客户端、设备查询、会话与终端兼容补丁 |
 
-协议实现来自固定版本的 [VallierDev/uu-remote-linux](https://github.com/VallierDev/uu-remote-linux)，来源记录于 `UPSTREAM.txt`。凭据不通过本地终端 IPC 传递，不写第二份令牌文件；跳转参数通过匿名描述符传给 Rust 客户端。Python 只负责构建与旧入口兼容。
+协议实现来自固定版本的 [VallierDev/uu-remote-linux](https://github.com/VallierDev/uu-remote-linux)，来源记录于 `UPSTREAM.txt`。凭据不通过本地终端 IPC 传递，不写第二份令牌文件。Python 只负责构建与旧入口兼容。
 
 更新源码后执行 `python3 scripts/build.py --install`。构建器能升级已知旧补丁，保留不冲突的本地修改；未知或冲突修改时停止。开发构建可使用 `--debug`。
 
@@ -244,9 +222,9 @@ python3 scripts/build.py --target x86_64-unknown-linux-gnu
 
 适配脚本默认生成 x86_64 Linux / glibc 2.28 目标，可通过 `UU_ZIG_TARGET` 调整 Zig 目标。`--target` 不能与 `--install` 同用。
 
-2026-11-14 的迁移前版本验证过 Windows 多终端隔离和经 Windows SSH 的真实链路。2026-12-05 新设备查询已实际读取到账号设备；命名目标、继承描述符、会话管理与主动断开使用本地模拟和真实本地 socket / PTY 验证。历史实机结果不作为新版本全部路线已实测的证明。
+2026-11-14 的迁移前版本验证过 Windows 多终端隔离和经 Windows SSH 的真实链路。2026-12-05 新设备查询已实际读取到账号设备；直接命名目标、会话管理与主动断开使用本地模拟和真实本地 socket / PTY 验证。这些是旧版本的历史证据，当前公共入口已移除 SSH 跳板；历史 SSH 验证不代表 Linux 直接 UU 链路已通过。
 
-macOS 本地共 267 项测试通过：230 项协议 viewer 测试、17 项原生入口测试和 20 项本地集成测试。恢复测试使用真实子进程 SIGKILL、私有文件和模拟 TERM 主机，覆盖 ID 复用、活跃会话保护、接回任务、恢复超时、Windows 活动复查、旧记录兼容与离线操作。原生入口通过 Clippy 检查，另有一个只供子进程测试调用的夹具按设计不单独执行。x86_64 Linux release 支持交叉构建；Linux 运行结果见 [Controller checks](https://github.com/YanLien/uu-headless-ssh/actions/workflows/controllers.yml)。这些测试不证明真实 Linux 设备间链路已验证。
+单层目标版本的本地验证包含 23 项原生入口测试和 32 项本地集成测试，覆盖不同 UU ID 的独立目标选择、拒绝跳板、旧配置迁移、进程与 socket 管理。协议后端沿用此前通过的 251 项回归；原生入口通过 Clippy 检查，另有一个子进程夹具按设计不单独执行。Linux 结果见 [Controller checks](https://github.com/YanLien/uu-headless-ssh/actions/workflows/controllers.yml)。本地模拟 Linux 目标不证明真实 Linux 被控服务已上线。
 
 2026-12-05 已在真实 Windows 被控端、全程无屏幕操作下验证：PowerShell 执行、正常退出清理、活动客户端拒绝清理、后台 SIGKILL 后记录保留与恢复删除、`attach` 接回后保留任务，以及下一次新建终端前自动补清。公开 `uu connect windows` 入口通过真实本地 PTY 执行命令并用 Ctrl+] 退出；测试后远端会话、本地记录和后台连接均归零。
 
@@ -263,6 +241,6 @@ cd .build/upstream
 TMPDIR=/private/tmp cargo test --locked --features native-viewer --bin uuremote-viewer -- --test-threads=1
 ```
 
-`config.json`、构建目录和二进制均不提交。第三方协议兼容实现，与网易无关联；未来 UU 更新可能需要适配。当前没有任意远程命令的结构化执行接口，也没有发布通用 TCP 隧道或 VPN。
+`config.json`、构建目录和二进制均不提交。第三方协议兼容实现，与网易无关联；未来 UU 更新可能需要适配。非交互执行通过 `uu exec` 提供；当前没有发布通用 TCP 隧道或 VPN。
 
 GPL-3.0，见 [LICENSE](LICENSE)。

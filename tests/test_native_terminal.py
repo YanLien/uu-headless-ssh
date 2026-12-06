@@ -184,7 +184,7 @@ class NativeTerminalTests(unittest.TestCase):
             executable = root / "bin/uu-headless"
             shutil.copy2(FRONTEND, executable)
             (root / "config.json").write_text(json.dumps({"uu_device_id": "a" * 16}))
-            result = subprocess.run([str(executable), "ssh", "--check"],
+            result = subprocess.run([str(executable), "check"],
                                     capture_output=True, timeout=5)
             self.assertNotEqual(result.returncode, 0)
             self.assertIs(json.loads(result.stdout)["ok"], False)

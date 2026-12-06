@@ -10,64 +10,20 @@ use cli::{Action, CleanupMode, ExecInput, FileKind, Options};
 use config::{Config, Connection};
 use serde_json::{json, Value};
 use std::{
-    io::Write,
-    os::{
-        fd::AsRawFd,
-        unix::{net::UnixStream, process::CommandExt},
-    },
+    os::{fd::AsRawFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
 
-/// Resolve old SSH scripts through the same named route model. An explicit
-/// --device still overrides their gateway without permitting a direct local SSH.
+/// A legacy device flag remains a direct device selection. No command or alias
+/// can turn this resolution into a connection through an intermediate host.
 fn connection(config: &Config, options: &Options) -> Result<Connection, String> {
-    let mut route = if matches!(options.action, Action::LegacySsh(_)) {
-        match config.resolve(None) {
-            Ok(route) if route.ssh.is_some() => route,
-            _ => config
-                .resolve(Some("linux-via-windows"))
-                .or_else(|_| config.resolve(Some("linux")))?,
-        }
-    } else if let Some(device) = &options.legacy_device {
-        Config::default().resolve(Some(device))?
+    if let Some(device) = &options.legacy_device {
+        Config::default().resolve(Some(device))
     } else {
-        config.resolve(options.target.as_deref())?
-    };
-    if matches!(options.action, Action::LegacySsh(_)) {
-        if route.ssh.is_none() {
-            return Err("旧 SSH 入口需要跳板目标配置 / Legacy SSH entry requires a configured gateway destination".into());
-        }
-        if let Some(device) = &options.legacy_device {
-            if !config::valid_device(device) {
-                return Err("UU 设备 ID 无效 / Invalid UU device ID".into());
-            }
-            route.device = device.clone();
-        }
+        config.resolve(options.target.as_deref())
     }
-    if options.legacy_terminal {
-        route.ssh = None;
-    }
-    Ok(route)
-}
-
-/// Pass a resolved route through an inherited anonymous socket, rather than
-/// creating another configuration file or exposing its contents in process args.
-fn route_pipe(route: &Value) -> Result<UnixStream, String> {
-    let (reader, mut writer) = UnixStream::pair().map_err(|_| "Cannot prepare connection route")?;
-    let payload = serde_json::to_vec(route).map_err(|_| "Invalid connection route")?;
-    if payload.len() > 2048 {
-        return Err("Connection route exceeds limit".into());
-    }
-    writer
-        .write_all(&payload)
-        .map_err(|_| "Cannot prepare connection route")?;
-    drop(writer);
-    if unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFD, 0) } < 0 {
-        return Err("Cannot inherit connection route".into());
-    }
-    Ok(reader)
 }
 
 fn targets(config: &Config, json: bool) -> Result<(), String> {
@@ -76,14 +32,13 @@ fn targets(config: &Config, json: bool) -> Result<(), String> {
         println!("{}", json!(rows));
         return Ok(());
     }
-    println!("{:<18} {:<20} {:<8} VIA", "TARGET", "ROUTE", "DEFAULT");
+    println!("{:<18} {:<20} DEFAULT", "TARGET", "DEVICE ID");
     for row in rows {
         println!(
-            "{:<18} {:<20} {:<8} {}",
+            "{:<18} {:<20} {}",
             catalog::display(&row["target"]),
-            catalog::display(&row["route"]),
+            catalog::display(&row["device_id"]),
             if row["default"] == true { "yes" } else { "" },
-            catalog::display(&row["via"])
         );
     }
     Ok(())
@@ -143,18 +98,17 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
         catalog::print_devices(&catalog::devices(root)?, options.json);
         return Ok(());
     }
-    let config =
-        if options.legacy_device.is_some() && !matches!(options.action, Action::LegacySsh(_)) {
-            Config::default()
-        } else {
-            match Config::read(config_path) {
-                Ok(config) => config,
-                Err(_) if options.target.as_deref().is_some_and(config::valid_device) => {
-                    Config::default()
-                }
-                Err(error) => return Err(error),
+    let config = if options.legacy_device.is_some() {
+        Config::default()
+    } else {
+        match Config::read(config_path) {
+            Ok(config) => config,
+            Err(_) if options.target.as_deref().is_some_and(config::valid_device) => {
+                Config::default()
             }
-        };
+            Err(error) => return Err(error),
+        }
+    };
     if options.action == Action::Targets {
         return targets(&config, options.json);
     }
@@ -213,12 +167,6 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
         return Err("请先构建 / Build first: python3 scripts/build.py".into());
     }
     let file_request = if let Action::File(file) = &options.action {
-        if route.ssh.is_some() {
-            return Err(
-                "文件传输暂需直接 UU 目标 / File transfer currently requires a direct UU target"
-                    .into(),
-            );
-        }
         let local_path = |value: &str, upload: bool| -> Result<PathBuf, String> {
             let path = std::env::current_dir()
                 .map_err(|_| "Cannot resolve local directory")?
@@ -276,8 +224,6 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
         _ => {}
     }
     let mut command = Command::new(executable);
-    let mut inherited_route = None;
-    let check = matches!(options.action, Action::Check | Action::LegacySsh(true));
     match options.action {
         Action::File(_) => {
             command
@@ -293,7 +239,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
             };
             let request = json!({"version":1,"target":route.name,"shell":exec.shell,
                 "timeout_seconds":exec.timeout,"output_limit":exec.output_limit,"cwd":exec.cwd,
-                "script":script,"argv":argv,"stdin":stdin,"ssh":route.backend_route(),"json":options.json});
+                "script":script,"argv":argv,"stdin":stdin,"json":options.json});
             let payload =
                 serde_json::to_string(&request).map_err(|_| "Cannot encode execution request")?;
             if payload.len() > 120000 {
@@ -345,31 +291,19 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
                 .arg(&socket)
                 .arg(id.to_string());
         }
-        Action::Connect | Action::Check | Action::LegacySsh(_) => {
-            if let Some(payload) = route.backend_route() {
-                let reader = route_pipe(&payload)?;
-                command
-                    .arg("terminal-route-local")
-                    .arg(&socket)
-                    .arg(reader.as_raw_fd().to_string());
-                if check {
-                    command.arg("--check");
-                }
-                inherited_route = Some(reader);
-            } else if check {
-                let reply = broker::request(&socket, &json!("List"), Duration::from_secs(40))?;
-                let rows = reply["Sessions"]
-                    .as_array()
-                    .ok_or("Invalid terminal-service reply")?;
-                println!(
-                    "{}",
-                    json!({"ok":true,"target":route.name,"device_id":route.device,
-                    "route":"uu-terminal","kind":"terminal-service","session_count":rows.len()})
-                );
-                return Ok(());
-            } else {
-                command.arg("terminal-local").arg(&socket);
-            }
+        Action::Check => {
+            let reply = broker::request(&socket, &json!("List"), Duration::from_secs(40))?;
+            let rows = reply["Sessions"]
+                .as_array()
+                .ok_or("Invalid terminal-service reply")?;
+            println!(
+                "{}",
+                json!({"ok":true,"target":route.name,"device_id":route.device,"route":"uu-terminal","kind":"terminal-service","session_count":rows.len()})
+            );
+            return Ok(());
+        }
+        Action::Connect => {
+            command.arg("terminal-local").arg(&socket);
         }
         Action::Devices
         | Action::Targets
@@ -381,10 +315,9 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
             unreachable!("handled before connection")
         }
     }
-    // Both the route descriptor and foreground TTY survive exec. The launcher
+    // The foreground TTY survives exec. The launcher
     // adds no resident process or extra PTY between the user and the Rust client.
     let _ = command.exec();
-    drop(inherited_route);
     Err("无法启动终端客户端 / Cannot start terminal client".into())
 }
 
@@ -402,7 +335,7 @@ fn main() {
         let exec_json=options.json&&matches!(options.action,Action::Exec(_));
         let file_json=options.json&&matches!(options.action,Action::File(_));
         let exec_target=options.target.clone();
-        let check = matches!(options.action, Action::Check | Action::LegacySsh(true));
+        let check = matches!(options.action, Action::Check);
         let result = (|| {
             let executable = std::env::current_exe()
                 .and_then(|path| path.canonicalize())

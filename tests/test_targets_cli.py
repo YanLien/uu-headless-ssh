@@ -1,7 +1,7 @@
 """Run named-target commands against fake IPC and device-list processes.
 
-The installed Rust executables, descriptor inheritance and Unix sockets are real;
-UU discovery responses, PowerShell and SSH are simulated. No remote session opens.
+The installed Rust executables and Unix sockets are real; device discovery and
+the UU terminal service are replaced. No remote session or SSH process opens.
 """
 import hashlib
 import fcntl
@@ -24,7 +24,7 @@ FRONTEND = ROOT / "bin/uu-headless"
 
 
 class Endpoint:
-    """A synthetic UU device with Ping, List and a scoped SSH-check handshake."""
+    """A synthetic direct UU device; an unexpected Open is a test failure."""
 
     def __init__(self):
         self.device = uuid.uuid4().hex[:16]
@@ -64,17 +64,8 @@ class Endpoint:
                         write_frame(connection, {"Recovery": {"cleanup_confirmed": True,
                                                                "removed": [], "resolved": [], "pending": []}})
                     else:
-                        assert "Open" in message and message["Open"]["session"] is None
-                        write_frame(connection, {"ReadyScoped": {"session": 9, "owned": 9}})
-                        write_frame(connection, {"Output": list(b"PS C:\\> ")})
-                        message = read_frame(connection)
-                        assert "Input" in message
-                        command = bytes(message["Input"])
-                        assert b"test@192.0.2.10" in command
-                        write_frame(connection, {"Output": list(b"\r\nlinux-host\r\ntest\r\nLinux\r\n__UU_CHECK_0__\r\n")})
-                        write_frame(connection, {"Exit": 0})
-                        assert read_frame(connection) == "Close"
-                        write_frame(connection, "Closed")
+                        raise AssertionError("unexpected operation on direct endpoint")
+
         except Exception as error:
             if not self.stop.is_set():
                 self.error = error
@@ -168,20 +159,30 @@ class TargetCliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout)[0]["target"], "pc")
 
-    def test_named_gateway_route_reaches_backend_over_inherited_descriptor(self):
-        """Resolve the UU gateway and verify the full Close/Closed check sequence."""
+    def test_gateway_configuration_is_rejected_before_contacting_a_device(self):
+        """A previous gateway target cannot open its Windows intermediary."""
         with Endpoint() as endpoint, tempfile.TemporaryDirectory(prefix="uu-target-", dir=LOCAL_TMP) as temporary:
             config = Path(temporary) / "config.json"
             config.write_text(json.dumps({"version": 2, "default": "pc", "targets": {
                 "pc": {"device_id": endpoint.device},
                 "server": {"via": "pc", "ssh": {"host": "192.0.2.10", "user": "test"}}}}))
             result = self.run_cli("check", "server", "--config", str(config))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIs(json.loads(result.stdout)["ok"], False)
+            self.assertIn("Only direct UU targets", result.stderr)
+            self.assertEqual(endpoint.messages, [])
+
+    def test_named_linux_target_queries_its_own_device(self):
+        """Two registered devices use different IPC endpoints without a gateway."""
+        with Endpoint() as windows, Endpoint() as linux, tempfile.TemporaryDirectory(prefix="uu-target-", dir=LOCAL_TMP) as temporary:
+            config = Path(temporary) / "config.json"
+            config.write_text(json.dumps({"version": 2, "default": "windows", "targets": {
+                "windows": {"device_id": windows.device}, "linux": {"device_id": linux.device}}}))
+            result = self.run_cli("check", "linux", "--config", str(config))
             self.assertEqual(result.returncode, 0, result.stderr)
-            report = json.loads(result.stdout)
-            self.assertIs(report["ok"], True)
-            self.assertEqual(report["target"], "server")
-            self.assertEqual(report["via_uu_device"], endpoint.device)
-            self.assertIsNone(endpoint.error)
+            self.assertEqual(json.loads(result.stdout)["device_id"], linux.device)
+            self.assertEqual(linux.messages, ["Ping", "List"])
+            self.assertEqual(windows.messages, [])
 
     def test_direct_target_check_does_not_open_a_remote_shell(self):
         """The terminal-service probe lists metadata; it never sends Open."""
@@ -205,7 +206,7 @@ class TargetCliTests(unittest.TestCase):
             self.assertEqual(endpoint.messages, ["Ping", "List"])
 
     def test_unconfigured_direct_linux_does_not_fall_back_to_windows_ssh(self):
-        """Old flat config exposes its jump route under an explicit legacy name."""
+        """Obsolete SSH fields never create a Linux alias or contact Windows."""
         with Endpoint() as endpoint, tempfile.TemporaryDirectory(prefix="uu-target-", dir=LOCAL_TMP) as temporary:
             config = Path(temporary) / "config.json"
             config.write_text(json.dumps({"uu_device_id": endpoint.device, "ssh_host": "192.0.2.10",
@@ -214,6 +215,21 @@ class TargetCliTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIs(json.loads(result.stdout)["ok"], False)
             self.assertEqual(endpoint.messages, [], "must fail before connecting to the Windows gateway")
+
+    def test_flat_config_lists_only_the_direct_device_and_rejects_ssh_entry(self):
+        """Retiring old fields changes neither the saved file nor the destination."""
+        with Endpoint() as endpoint, tempfile.TemporaryDirectory(prefix="uu-target-", dir=LOCAL_TMP) as temporary:
+            config = Path(temporary) / "config.json"
+            config.write_text(json.dumps({"uu_device_id": endpoint.device,"ssh_host":"192.0.2.10","ssh_user":"test"}))
+            before = config.read_bytes()
+            result = self.run_cli("targets", "--config", str(config), "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), [{"target":"windows","device_id":endpoint.device,"default":True}])
+            self.assertEqual(config.read_bytes(), before)
+            removed = self.run_cli("ssh", "--device", endpoint.device)
+            self.assertNotEqual(removed.returncode, 0)
+            self.assertIn("SSH gateway entry removed", removed.stderr)
+            self.assertEqual(endpoint.messages, [])
 
     def test_disconnect_uses_existing_ipc_without_starting_another_connection(self):
         """The stop command talks only to the existing local fake endpoint."""

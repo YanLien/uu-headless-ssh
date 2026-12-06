@@ -58,9 +58,6 @@ pub enum Action {
     Exec(ExecOptions),
 
     File(FileOptions),
-
-    /// Compatibility only: select the old Linux-through-Windows destination.
-    LegacySsh(bool),
 }
 
 #[derive(Debug, PartialEq)]
@@ -234,8 +231,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 None,
             )
         }
-        ["ssh"] => (Action::LegacySsh(false), None),
-        ["ssh", "--check"] | ["--check"] => (Action::LegacySsh(true), None),
+        ["--check"] => (Action::Check,None),
+        ["ssh", ..]=>return Err("SSH 跳板入口已移除；请用 uu connect TARGET 直连目标设备 / SSH gateway entry removed; connect directly with uu connect TARGET".into()),
         _ => return Err(HELP.into()),
     };
     if target
@@ -515,10 +512,7 @@ mod tests {
         .unwrap();
         assert_eq!(options.action, Action::Attach(7));
         assert_eq!(options.legacy_device.as_deref(), Some("aaaaaaaaaaaaaaaa"));
-        assert_eq!(
-            parse(&["--check".into()]).unwrap().action,
-            Action::LegacySsh(true)
-        );
+        assert_eq!(parse(&["--check".into()]).unwrap().action, Action::Check);
     }
 
     /// Recovery, offline inspection and explicit local-record removal remain

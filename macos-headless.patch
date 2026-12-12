@@ -1415,19 +1415,21 @@ index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d10
  }
 diff --git a/src/viewer/tools/execution.rs b/src/viewer/tools/execution.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ab74a51ce87068d649a0491bdb54794871ffda87
+index 0000000000000000000000000000000000000000..f02e4b11a025e58fcbdc795af584811d8b936577
 --- /dev/null
 +++ b/src/viewer/tools/execution.rs
-@@ -0,0 +1,806 @@
+@@ -0,0 +1,818 @@
 +//! Noninteractive jobs reuse the owned-session broker. Scripts and terminal
-+//! bytes stay in memory; results explicitly describe a merged terminal stream.
++//! bytes stay in memory. Windows native processes run with separate pipes.
++mod windows;
++
 +use super::{
 +    ssh,
 +    terminal_ipc::{self, Message},
 +};
 +use base64::Engine;
 +use serde::{Deserialize, Serialize};
-+use serde_json::{json, Value};
++use serde_json::Value;
 +use std::{path::Path, time::Duration};
 +use tokio::net::UnixStream;
 +
@@ -1569,6 +1571,9 @@ index 0000000000000000000000000000000000000000..ab74a51ce87068d649a0491bdb547948
 +
 +    terminal_output_base64: String,
 +
++    #[serde(flatten)]
++    streams: Option<windows::Streams>,
++
 +    output_kind: &'static str,
 +
 +    exit_code: Option<i64>,
@@ -1593,6 +1598,7 @@ index 0000000000000000000000000000000000000000..ab74a51ce87068d649a0491bdb547948
 +            target,
 +            output: String::new(),
 +            terminal_output_base64: String::new(),
++            streams: None,
 +            output_kind: "merged_terminal",
 +            exit_code: None,
 +            timed_out: false,
@@ -1629,7 +1635,12 @@ index 0000000000000000000000000000000000000000..ab74a51ce87068d649a0491bdb547948
 +            );
 +        } else {
 +            use std::io::Write;
-+            let _ = std::io::stdout().write_all(self.output.as_bytes());
++            if let Some(streams) = &self.streams {
++                let _ = std::io::stdout().write_all(&streams.stdout);
++                let _ = std::io::stderr().write_all(&streams.stderr);
++            } else {
++                let _ = std::io::stdout().write_all(self.output.as_bytes());
++            }
 +            if let Some(error) = self.error {
 +                eprintln!(
 +                    "uu exec: {error}; cleanup_confirmed={}",
@@ -1692,8 +1703,6 @@ index 0000000000000000000000000000000000000000..ab74a51ce87068d649a0491bdb547948
 +    gateway: Option<Shell>,
 +    nonce: &str,
 +) -> Result<Launch, String> {
-+    let begin = format!("__UU_EXEC_BEGIN_{nonce}__");
-+    let ready = format!("__UU_EXEC_READY_{nonce}__");
 +    let end = format!("__UU_EXEC_END_{nonce}__");
 +    let input_end = format!("__UU_EXEC_INPUT_{nonce}__");
 +    let (program, payload) = if shell == Shell::Sh {
@@ -1715,42 +1724,7 @@ index 0000000000000000000000000000000000000000..ab74a51ce87068d649a0491bdb547948
 +        );
 +        (format!("sh -c {}", posix(&bootstrap)), script.into_bytes())
 +    } else {
-+        let native = request.argv.as_ref().map(|args| {
-+            args.iter()
-+                .skip(1)
-+                .map(|arg| windows_arg(arg))
-+                .collect::<Vec<_>>()
-+                .join(" ")
-+        });
-+        let payload=serde_json::to_vec(&json!({"script":request.script,"argv":request.argv,"cwd":request.cwd,"native_arguments":native})).map_err(|_|"Cannot encode execution payload")?;
-+        let mode = if shell == Shell::Cmd {
-+            "cmd"
-+        } else {
-+            "powershell"
-+        };
-+        let child = format!(
-+            r#"$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); [Console]::WriteLine('{ready}'); $b=[Text.StringBuilder]::new(); $l=[Text.StringBuilder]::new(); while($true){{$k=[Console]::ReadKey($true).KeyChar; if($k -eq [char]13 -or $k -eq [char]10){{if($l.ToString() -eq '{input_end}'){{break}}; [void]$b.Append($l); [void]$l.Clear()}}else{{[void]$l.Append($k)}}; if($b.Length+$l.Length -gt 1048576){{exit 125}}}}; [Console]::WriteLine('{begin}'); try{{$r=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b.ToString()))|ConvertFrom-Json; if($r.cwd){{Set-Location -LiteralPath $r.cwd}}; if($r.argv -or '{mode}' -eq 'cmd'){{$i=[Diagnostics.ProcessStartInfo]::new(); $i.UseShellExecute=$false; $i.WorkingDirectory=(Get-Location).ProviderPath; if($r.argv){{$i.FileName=[string]$r.argv[0]; if($i.PSObject.Properties['ArgumentList']){{foreach($a in $r.argv|Select-Object -Skip 1){{$i.ArgumentList.Add([string]$a)}}}}else{{$i.Arguments=$r.native_arguments}}}}else{{$i.FileName=$env:ComSpec; $i.Arguments='/d /s /c "'+$r.script+'"'}}; $p=[Diagnostics.Process]::Start($i); $p.WaitForExit(); exit $p.ExitCode}}; $global:LASTEXITCODE=0; & ([scriptblock]::Create([string]$r.script)); $uok=$?; if(-not $uok){{if($global:LASTEXITCODE -ne 0){{exit $global:LASTEXITCODE}}; exit 1}}; exit 0}}catch{{[Console]::Error.WriteLine($_.ToString());exit 1}}"#
-+        );
-+        let executable = if shell == Shell::Pwsh {
-+            "pwsh"
-+        } else {
-+            "powershell"
-+        };
-+        let arguments = format!(
-+            "-NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
-+            encoded_ps(&child)
-+        );
-+        let outer = format!(
-+            r#"$ErrorActionPreference='Stop'; try{{$i=[Diagnostics.ProcessStartInfo]::new();$i.FileName={};$i.Arguments={};$i.UseShellExecute=$false;$p=[Diagnostics.Process]::Start($i);$p.WaitForExit();$u=$p.ExitCode}}catch{{$u=127}};[Console]::WriteLine();[Console]::WriteLine(('{end}'+$u+'__'));exit $u"#,
-+            powershell(executable),
-+            powershell(&arguments)
-+        );
-+        let program=match gateway {
-+            Some(Shell::Powershell|Shell::Pwsh)=>format!("{executable} {arguments}; $uuExecStatus=$LASTEXITCODE; [Console]::WriteLine(); [Console]::WriteLine(('{end}'+$uuExecStatus+'__'))"),
-+            Some(Shell::Cmd)=>format!("cmd /v:on /s /c \"{executable} {arguments} & set uuExecStatus=!errorlevel! & echo. & echo {end}!uuExecStatus!__ & exit /b !uuExecStatus!\""),
-+            _=>format!("{executable} -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",encoded_ps(&outer)),
-+        };
-+        (program, payload)
++        windows::launch(request, shell, gateway, nonce)?
 +    };
 +    if payload.len() > 512 * 1024 {
 +        return Err("执行内容编码后过大 / Encoded execution input is too large".into());
@@ -2053,8 +2027,9 @@ index 0000000000000000000000000000000000000000..ab74a51ce87068d649a0491bdb547948
 +    });
 +    let nonce = super::super::wire::uuid().replace('-', "");
 +    let mut decoder = Decoder::new(&nonce, request.output_limit);
++    let mut records = None;
 +    let (payload_error, mut payload_failed) = tokio::sync::mpsc::channel(1);
-+    let mut payload_task = None;
++    let mut payload_task: Option<tokio::task::JoinHandle<tokio::net::unix::OwnedWriteHalf>> = None;
 +    let mut output_writer = Some(writer);
 +    let mut attempted = false;
 +    enum End {
@@ -2095,6 +2070,14 @@ index 0000000000000000000000000000000000000000..ab74a51ce87068d649a0491bdb547948
 +            };
 +            result.session_id = Some(owned);
 +            let shell = request.choose_shell(detected)?;
++            if shell != Shell::Sh {
++                // Keep encoded pipe records within a single console row.
++                terminal_ipc::write(writer, &Message::Resize(4096, 40))
++                    .await
++                    .map_err(|_| "cannot_prepare_execution_console")?;
++                records = Some(windows::Records::new(&nonce));
++                result.output_kind = "separate_pipes";
++            }
 +            let launch =
 +                build(&request, shell, detected, &nonce).map_err(|_| "cannot_prepare_execution")?;
 +            terminal_ipc::write(writer, &Message::Input(launch.command))
@@ -2105,6 +2088,28 @@ index 0000000000000000000000000000000000000000..ab74a51ce87068d649a0491bdb547948
 +                let response = tokio::select! {r=incoming.recv()=>r.ok_or("execution_transport_closed")?.map_err(|_|"execution_transport_closed")?,_=payload_failed.recv(),if payload_task.is_some()=>return Err("cannot_send_execution_input")};
 +                match response {
 +                    Message::Output(bytes) => {
++                        if let Some(records) = records.as_mut().filter(|_| decoder.is_ready) {
++                            if let Some(status) = records.receive(&bytes, &mut decoder)? {
++                                return Ok(status);
++                            }
++                            if let Some(ack) = records.take_ack() {
++                                // The child reads the entire payload before sending records.
++                                // Reclaim the same IPC writer before acknowledging a batch.
++                                if let Some(task) = &mut payload_task {
++                                    let writer =
++                                        task.await.map_err(|_| "cannot_send_execution_input")?;
++                                    payload_task = None;
++                                    output_writer = Some(writer);
++                                }
++                                terminal_ipc::write(
++                                    output_writer.as_mut().unwrap(),
++                                    &Message::Input(vec![ack]),
++                                )
++                                .await
++                                .map_err(|_| "cannot_acknowledge_execution_output")?;
++                            }
++                            continue;
++                        }
 +                        decoder.push(&bytes);
 +                        if decoder.is_ready && payload.is_some() {
 +                            let bytes = payload.take().unwrap();
@@ -2178,10 +2183,17 @@ index 0000000000000000000000000000000000000000..ab74a51ce87068d649a0491bdb547948
 +            }
 +        }
 +    }
-+    decoder.finish_partial();
-+    result.output = text(&decoder.output);
-+    result.terminal_output_base64 =
-+        base64::engine::general_purpose::STANDARD.encode(&decoder.output);
++    if let Some(records) = records {
++        result.streams = Some(records.streams);
++        result.output = String::from_utf8_lossy(&decoder.output).replace("\r\n", "\n");
++    } else {
++        decoder.finish_partial();
++        result.output = text(&decoder.output);
++    }
++    if request.json {
++        result.terminal_output_base64 =
++            base64::engine::general_purpose::STANDARD.encode(&decoder.output);
++    }
 +    result.output_truncated = decoder.overflow;
 +    if attempted {
 +        result.cleanup_confirmed = false;
@@ -2227,10 +2239,10 @@ index 0000000000000000000000000000000000000000..ab74a51ce87068d649a0491bdb547948
 +mod tests;
 diff --git a/src/viewer/tools/execution/tests.rs b/src/viewer/tools/execution/tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..c163942ebb114b71c5f4dd493d03e8a4b2358bdb
+index 0000000000000000000000000000000000000000..3247fafe8b29835b017a12e088b3166be62ae740
 --- /dev/null
 +++ b/src/viewer/tools/execution/tests.rs
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,328 @@
 +//! Real local sh processes check framing and exit semantics; the UU link and
 +//! its ownership service are replaced by a private IPC fixture with Close ACKs.
 +use super::*;
@@ -2359,7 +2371,25 @@ index 0000000000000000000000000000000000000000..c163942ebb114b71c5f4dd493d03e8a4
 +    .unwrap();
 +    assert!(launch.command.len() < 8191);
 +    assert!(!String::from_utf8_lossy(&launch.command).contains("SENTINEL_PRIVATE_SCRIPT"));
-+    assert!(launch.payload.len() > 60000);
++    let data: Vec<_> = launch
++        .payload
++        .split(|&c| c == b'_')
++        .next()
++        .unwrap()
++        .iter()
++        .copied()
++        .filter(|c| !c.is_ascii_whitespace())
++        .collect();
++    let compressed = base64::engine::general_purpose::STANDARD
++        .decode(data)
++        .unwrap();
++    let mut envelope = String::new();
++    std::io::Read::read_to_string(
++        &mut flate2::read::GzDecoder::new(&compressed[..]),
++        &mut envelope,
++    )
++    .unwrap();
++    assert!(envelope.len() > 60000);
 +    assert_eq!(windows_arg("a b\\"), "\"a b\\\\\"");
 +    assert_eq!(windows_arg("a\"b"), "\"a\\\"b\"");
 +}
@@ -2478,6 +2508,424 @@ index 0000000000000000000000000000000000000000..c163942ebb114b71c5f4dd493d03e8a4
 +    assert!(result.output_truncated);
 +    assert!(result.cleanup_confirmed);
 +    assert_eq!(result.error, Some("output_limit_exceeded"));
++}
++
++/// Model the Windows pipe writer before a ConPTY repaint or IPC split.
++fn pipe_record(number: usize, channel: &str, value: &str) -> String {
++    use sha2::{Digest, Sha256};
++    let body = format!("{number}|{channel}|{value}");
++    let digest = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&body));
++    format!("~test|{body}|{digest}!\r\n")
++}
++
++/// A later valid exit cannot hide a damaged stdout block. Replaying the same
++/// batch must restore the gap without duplicating the earlier stderr bytes.
++#[test]
++fn windows_records_recover_redraws_without_leaking_terminal_text() {
++    let stderr = pipe_record(0, "1", "ZQ==");
++    let stdout = pipe_record(1, "0", "AP8gIA==");
++    let damage = stdout.replace("AP8g", "AP9g");
++    let exit = pipe_record(2, "exit", "37");
++    let mut records = windows::Records::new("test");
++    let mut decoder = Decoder::new("test", 1024);
++    let first = format!("PRIVATE\r\n{stderr}{damage}{exit}");
++    assert_eq!(records.receive(first.as_bytes(), &mut decoder), Ok(None));
++    assert_eq!(decoder.output, b"e");
++    let replay = format!("\x1b[2J{stderr}{stdout}{exit}");
++    let mut code = None;
++    for byte in replay.as_bytes() {
++        if let Some(status) = records.receive(&[*byte], &mut decoder).unwrap() {
++            code = Some(status);
++        }
++    }
++    assert_eq!(code, Some(37));
++    assert_eq!(decoder.output, b"e\0\xff  ");
++    assert_eq!(
++        serde_json::to_value(&records.streams).unwrap()["stdout_base64"],
++        "AP8gIA=="
++    );
++    assert_eq!(records.streams.stderr, b"e");
++}
++
++/// Only the complete window gets acknowledged. A lost ack is recoverable and
++/// replayed records do not consume any of the shared output budget.
++#[test]
++fn windows_ack_and_limit_count_only_distinct_decoded_bytes() {
++    let mut records = windows::Records::new("test");
++    let mut decoder = Decoder::new("test", 9);
++    for number in 0..8 {
++        assert_eq!(records.take_ack(), None);
++        let row = pipe_record(number, "0", "YQ==");
++        assert_eq!(records.receive(row.as_bytes(), &mut decoder), Ok(None));
++    }
++    assert_eq!(records.take_ack(), Some(b'B'));
++    let replay = pipe_record(7, "0", "YQ==");
++    assert_eq!(records.receive(replay.as_bytes(), &mut decoder), Ok(None));
++    assert_eq!(records.take_ack(), Some(b'B'));
++    let over = pipe_record(8, "1", "YmM=");
++    assert_eq!(
++        records.receive(over.as_bytes(), &mut decoder),
++        Err("output_limit_exceeded")
++    );
++    assert!(decoder.overflow);
++    assert_eq!(decoder.output, b"aaaaaaaab");
++    assert_eq!(records.streams.stderr, b"b");
++}
+diff --git a/src/viewer/tools/execution/windows.ps1 b/src/viewer/tools/execution/windows.ps1
+new file mode 100644
+index 0000000000000000000000000000000000000000..819558e2ea9ecb83f53bed7162ef2606d8892a21
+--- /dev/null
++++ b/src/viewer/tools/execution/windows.ps1
+@@ -0,0 +1,94 @@
++# Keep program bytes out of the console renderer. Each record is independently
++# verifiable, including its position, channel and the final process status.
++$ErrorActionPreference = 'Stop'
++$sha = [Security.Cryptography.SHA256]::Create()
++$state = @{ Sequence = 0; Batch = [Collections.Generic.List[string]]::new() }
++
++# ConPTY can coalesce a burst of writes into a single redraw. Keep a bounded
++# replay window until the reader confirms the last consecutive record.
++function Confirm-Batch {
++    $ack = [char][int](65 + ([Math]::Floor($state.Sequence / 8) % 26))
++    for ($attempt = 0; $attempt -lt 8; $attempt++) {
++        $timer = [Diagnostics.Stopwatch]::StartNew()
++        while ($timer.ElapsedMilliseconds -lt 400) {
++            if ([Console]::KeyAvailable) {
++                if ([Console]::ReadKey($true).KeyChar -ceq $ack) {
++                    $state.Batch.Clear()
++                    [Console]::Clear()
++                    return
++                }
++            } else {
++                [Threading.Thread]::Sleep(10)
++            }
++        }
++        # Reset the viewport so the renderer cannot elide a repeated row.
++        [Console]::Clear()
++        [Threading.Thread]::Sleep(30)
++        foreach ($record in $state.Batch) {
++            [Console]::WriteLine($record)
++            [Threading.Thread]::Sleep(12)
++        }
++    }
++    [Console]::WriteLine("~$nonce|abort!")
++    exit 125
++}
++
++function Write-Record($kind, $value) {
++    $body = "$($state.Sequence)|$kind|$value"
++    $digest = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($body))
++    $record = "~$nonce|$body|$([Convert]::ToBase64String($digest))!"
++    $state.Batch.Add($record)
++    [Console]::WriteLine($record)
++    $state.Sequence++
++    if ($state.Batch.Count -eq 8 -or 'exit' -eq $kind) {
++        Confirm-Batch
++    }
++}
++
++$process = $null
++try {
++    $start = [Diagnostics.ProcessStartInfo]::new()
++    $start.UseShellExecute = $false
++    $start.RedirectStandardInput = $true
++    $start.RedirectStandardOutput = $true
++    $start.RedirectStandardError = $true
++    if ($request.cwd) { Set-Location -LiteralPath $request.cwd }
++    $start.WorkingDirectory = (Get-Location).ProviderPath
++    $start.FileName = $request.program
++    $start.Arguments = $request.arguments
++    $process = [Diagnostics.Process]::Start($start)
++    if ($null -ne $request.script) {
++        $source = [Text.Encoding]::UTF8.GetBytes($request.script)
++        $process.StandardInput.BaseStream.Write($source, 0, $source.Length)
++    }
++    $process.StandardInput.Close()
++
++    # Both pipes must drain concurrently even when one stays silent or closes early.
++    $pipes = @($process.StandardOutput.BaseStream, $process.StandardError.BaseStream)
++    $buffers = @([byte[]]::new(2880), [byte[]]::new(2880))
++    $tasks = @{}
++    foreach ($index in 0,1) {
++        $tasks[$index] = $pipes[$index].ReadAsync($buffers[$index], 0, 2880)
++    }
++    while ($tasks.Count) {
++        [void][Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]$tasks.Values)
++        foreach ($index in 0,1) {
++            if (!$tasks[$index].IsCompleted) { continue }
++            $count = $tasks[$index].Result
++            if (!$count) {
++                $tasks.Remove($index)
++                continue
++            }
++            Write-Record $index ([Convert]::ToBase64String($buffers[$index], 0, $count))
++            $tasks[$index] = $pipes[$index].ReadAsync($buffers[$index], 0, 2880)
++        }
++    }
++    $process.WaitForExit()
++    Write-Record 'exit' $process.ExitCode
++} catch {
++    Write-Record 1 ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($_.ToString())))
++    Write-Record 'exit' 1
++} finally {
++    if ($process) { $process.Dispose() }
++    $sha.Dispose()
++}
+diff --git a/src/viewer/tools/execution/windows.rs b/src/viewer/tools/execution/windows.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf2bd7bce918a87137976dbf2e11818ea1a0c8a9
+--- /dev/null
++++ b/src/viewer/tools/execution/windows.rs
+@@ -0,0 +1,250 @@
++//! A console can repaint old rows or drop individual glyphs. Only accept
++//! complete, ordered records from the process pipes, never screen contents.
++use super::{encoded_ps, windows_arg, Request, Shell};
++use base64::{engine::general_purpose::STANDARD, Engine};
++use flate2::{write::GzEncoder, Compression};
++use serde_json::json;
++use sha2::{Digest, Sha256};
++use std::io::Write;
++
++const SCRIPT_RUNNER: &str = r#"
++$ErrorActionPreference = 'Stop'
++$ProgressPreference = 'SilentlyContinue'
++[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
++$source = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8).ReadToEnd()
++$global:LASTEXITCODE = 0
++try {
++    # Capture the last pipeline status inside the block. After the block
++    # returns, $? refers to the invocation and LASTEXITCODE can be stale.
++    $block = [scriptblock]::Create($source)
++    if ($block.Ast.EndBlock.Unnamed) {
++        $finish = 'if (!$?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }'
++        $block = [scriptblock]::Create($source + [Environment]::NewLine + $finish)
++    }
++    . $block
++} catch {
++    [Console]::Error.WriteLine($_.ToString())
++    exit 1
++}
++"#;
++
++/// Send the script through the child's stdin so its contents never enter a
++/// Windows native command line. Literal argv uses CRT quoting exactly once.
++pub(super) fn launch(
++    request: &Request,
++    shell: Shell,
++    gateway: Option<Shell>,
++    nonce: &str,
++) -> Result<(String, Vec<u8>), String> {
++    let executable = if shell == Shell::Pwsh {
++        "pwsh"
++    } else {
++        "powershell"
++    };
++    let (program, arguments, script) = if let Some(argv) = &request.argv {
++        let arguments = argv[1..]
++            .iter()
++            .map(|arg| windows_arg(arg))
++            .collect::<Vec<_>>()
++            .join(" ");
++        (argv[0].as_str(), arguments, None)
++    } else if shell == Shell::Cmd {
++        let source = request.script.as_deref().unwrap_or_default();
++        ("cmd.exe", format!(r#"/d /s /c "{source}""#), None)
++    } else {
++        let arguments = format!(
++            "-NoLogo -NoProfile -NonInteractive -OutputFormat Text -Command {}",
++            windows_arg(SCRIPT_RUNNER)
++        );
++        (executable, arguments, request.script.as_deref())
++    };
++    let data =
++        json!({"program":program, "arguments":arguments, "script":script, "cwd":request.cwd});
++    let envelope = format!(
++        "$request = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')) | ConvertFrom-Json\n{}",
++        STANDARD.encode(data.to_string()),
++        include_str!("windows.ps1"),
++    );
++    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
++    encoder
++        .write_all(envelope.as_bytes())
++        .map_err(|e| e.to_string())?;
++    let payload = encoder.finish().map_err(|e| e.to_string())?;
++
++    // READY is assembled at runtime so a command echo cannot release input.
++    let loader = format!(
++        r#"$ErrorActionPreference='Stop';
++        $nonce='{nonce}';
++        [Console]::WriteLine('__UU_EXEC_READY_'+$nonce+'__');
++        $data=[Text.StringBuilder]::new();
++        $line=[Text.StringBuilder]::new();
++        while($true) {{
++            $key=[Console]::ReadKey($true).KeyChar;
++            if($key -eq [char]13 -or $key -eq [char]10) {{
++                if($line.ToString() -eq '__UU_EXEC_INPUT_'+$nonce+'__') {{ break }};
++                [void]$data.Append($line);
++                [void]$line.Clear();
++            }} else {{ [void]$line.Append($key) }};
++            if($data.Length+$line.Length -gt 1048576) {{ throw 'input limit' }}
++        }};
++        $inputBytes=[IO.MemoryStream]::new([Convert]::FromBase64String($data.ToString()));
++        $gzip=[IO.Compression.GZipStream]::new($inputBytes,[IO.Compression.CompressionMode]::Decompress);
++        $source=[IO.StreamReader]::new($gzip).ReadToEnd();
++        . ([scriptblock]::Create($source))"#
++    ).lines().map(str::trim).collect::<Vec<_>>().join(" ");
++    let run = match gateway {
++        Some(Shell::Powershell | Shell::Pwsh) => format!("& {{ {loader} }}"),
++        _ => format!(
++            "{executable} -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
++            encoded_ps(&loader)
++        ),
++    };
++    Ok((run, payload))
++}
++
++/// Keep original bytes until the caller chooses text JSON or raw local pipes.
++#[derive(Default)]
++pub(super) struct Streams {
++    pub stdout: Vec<u8>,
++
++    pub stderr: Vec<u8>,
++}
++
++impl serde::Serialize for Streams {
++    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
++        use serde::ser::SerializeStruct;
++        let mut fields = serializer.serialize_struct("Streams", 4)?;
++        fields.serialize_field("stdout", &String::from_utf8_lossy(&self.stdout))?;
++        fields.serialize_field("stderr", &String::from_utf8_lossy(&self.stderr))?;
++        fields.serialize_field("stdout_base64", &STANDARD.encode(&self.stdout))?;
++        fields.serialize_field("stderr_base64", &STANDARD.encode(&self.stderr))?;
++        fields.end()
++    }
++}
++
++pub(super) struct Records {
++    prefix: String,
++
++    sequence: usize,
++
++    pending: Vec<u8>,
++
++    escape: super::ssh::Escape,
++
++    pub streams: Streams,
++
++    ack: Option<u8>,
++}
++
++impl Records {
++    pub fn new(nonce: &str) -> Self {
++        Self {
++            prefix: format!("~{nonce}|"),
++            sequence: 0,
++            pending: Vec::new(),
++            escape: Default::default(),
++            streams: Streams::default(),
++            ack: None,
++        }
++    }
++
++    pub fn take_ack(&mut self) -> Option<u8> {
++        self.ack.take()
++    }
++
++    pub fn receive(
++        &mut self,
++        bytes: &[u8],
++        decoder: &mut super::Decoder,
++    ) -> Result<Option<i64>, &'static str> {
++        for &byte in bytes {
++            let room = decoder.limit - decoder.output.len();
++            match self.push(byte, room, &mut decoder.output) {
++                Ok(Some(status)) => return Ok(Some(status)),
++                Ok(None) => {}
++                Err(error) => {
++                    decoder.overflow = error == "output_limit_exceeded";
++                    return Err(error);
++                }
++            }
++        }
++        Ok(None)
++    }
++
++    /// Ignore unrelated terminal redraws. The next verified sequence number
++    /// catches a missing record even when its entire prefix was lost.
++    fn push(
++        &mut self,
++        byte: u8,
++        room: usize,
++        merged: &mut Vec<u8>,
++    ) -> Result<Option<i64>, &'static str> {
++        if !self.escape.text(byte) || byte.is_ascii_whitespace() {
++            return Ok(None);
++        }
++        if byte == b'~' {
++            self.pending.clear();
++        }
++        if byte != b'!' {
++            if self.pending.len() < 4352 && (byte == b'~' || !self.pending.is_empty()) {
++                self.pending.push(byte);
++            }
++            return Ok(None);
++        }
++
++        let bytes = std::mem::take(&mut self.pending);
++        let Some(record) = std::str::from_utf8(&bytes)
++            .ok()
++            .and_then(|s| s.strip_prefix(&self.prefix))
++        else {
++            return Ok(None);
++        };
++        if record == "abort" {
++            return Err("execution_record_delivery_failed");
++        }
++        let Some((body, digest)) = record.rsplit_once('|') else {
++            return Ok(None);
++        };
++        if STANDARD.encode(Sha256::digest(body)) != digest {
++            return Ok(None);
++        }
++        let invalid = "execution_record_corrupt";
++        let mut fields = body.split('|');
++        let number = fields
++            .next()
++            .and_then(|n| n.parse::<usize>().ok())
++            .ok_or(invalid)?;
++        if number > self.sequence {
++            return Ok(None);
++        }
++        // Re-acknowledge the last record if the previous ack was lost.
++        if number % 8 == 7 && self.sequence - number <= 1 {
++            self.ack = Some(b'A' + ((number / 8 + 1) % 26) as u8);
++        }
++        if number < self.sequence {
++            return Ok(None);
++        }
++        self.sequence += 1;
++        let kind = fields.next().ok_or(invalid)?;
++        let value = fields.next().ok_or(invalid)?;
++        let pipe = match kind {
++            "0" => &mut self.streams.stdout,
++            "1" => &mut self.streams.stderr,
++            "exit" => {
++                return value
++                    .parse::<i32>()
++                    .map(|n| Some(i64::from(n)))
++                    .map_err(|_| invalid)
++            }
++            _ => return Err(invalid),
++        };
++        let block = STANDARD.decode(value).map_err(|_| invalid)?;
++        let accepted = &block[..room.min(block.len())];
++        pipe.extend_from_slice(accepted);
++        merged.extend_from_slice(accepted);
++        if block.len() > room {
++            return Err("output_limit_exceeded");
++        }
++        Ok(None)
++    }
 +}
 diff --git a/src/viewer/tools/file_ipc.rs b/src/viewer/tools/file_ipc.rs
 new file mode 100644
@@ -4188,10 +4636,10 @@ index 0000000000000000000000000000000000000000..1fe41980b8f43e8dcbff7d31b63e9b86
 +}
 diff --git a/src/viewer/tools/lifecycle.rs b/src/viewer/tools/lifecycle.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4ce5a47987249ca0dbc714170a95e9937850750b
+index 0000000000000000000000000000000000000000..a624e8e21c053ff464319bb0f5cba899f57f43e7
 --- /dev/null
 +++ b/src/viewer/tools/lifecycle.rs
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,381 @@
 +//! A terminal created for one command belongs to that command. Keep cleanup
 +//! outside its cancellable I/O future so signaling errors cannot skip deletion.
 +use super::{
@@ -4240,6 +4688,9 @@ index 0000000000000000000000000000000000000000..4ce5a47987249ca0dbc714170a95e993
 +    /// Captured from the first owned inventory, never a later reused id.
 +    created_at_ms: Option<u64>,
 +
++    /// Shell descriptor from the same LIST row as the owned identity.
++    shell: Option<super::execution::Shell>,
++
 +    /// Only the first post-OPEN inventory belongs to the observation window.
 +    /// Failure or cancellation must not let a later singleton acquire ownership.
 +    identification_started: bool,
@@ -4266,6 +4717,7 @@ index 0000000000000000000000000000000000000000..4ce5a47987249ca0dbc714170a95e993
 +            wire: None,
 +            owned: None,
 +            created_at_ms: None,
++            shell: None,
 +            identification_started: false,
 +        });
 +    }
@@ -4322,12 +4774,17 @@ index 0000000000000000000000000000000000000000..4ce5a47987249ca0dbc714170a95e993
 +        self.state.lock().unwrap().as_ref().and_then(|tracked|tracked.created_at_ms)
 +    }
 +
++    pub fn shell(&self) -> Option<super::execution::Shell> {
++        self.state.lock().unwrap().as_ref().and_then(|tracked| tracked.shell)
++    }
++
 +    fn persist_inventory(&self, rows: &[Value]) -> Result<(), String> {
 +        let owned = self.owned();
 +        let matches: Vec<_> = rows.iter().filter(|row| owned.is_some()
 +            && row["session_id"].as_u64() == owned.map(u64::from)).collect();
 +        let row = if matches.len() == 1 { Some(matches[0]) } else { None };
 +        if let Some(tracked) = self.state.lock().unwrap().as_mut() {
++            tracked.shell = row.and_then(|row| super::execution::Shell::detect(&row["shell"]));
 +            tracked.created_at_ms = row.and_then(|row|row["created_at_ms"].as_u64()).filter(|stamp|*stamp>0);
 +        }
 +        let mut durable = self.durable.lock().unwrap();
@@ -6354,10 +6811,10 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..4a818da598470e2b4c3600252e0e73d2
  }
  
 diff --git a/src/viewer/tools/terminal_ipc.rs b/src/viewer/tools/terminal_ipc.rs
-index addf567fdd4aa99a4992025e14d3016222a0be34..6de8e40b2880fd12d9a5d6e92ea5d0b0bd98e7ef 100644
+index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a6e54584c 100644
 --- a/src/viewer/tools/terminal_ipc.rs
 +++ b/src/viewer/tools/terminal_ipc.rs
-@@ -1,59 +1,669 @@
+@@ -1,59 +1,668 @@
 -//! Local TTY clients share the list process's Terminal; no cloud credentials cross IPC.
 -use super::{terminal::{Terminal,Event},cli};
 -use std::{path::{Path,PathBuf},sync::Arc};
@@ -7068,8 +7525,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..6de8e40b2880fd12d9a5d6e92ea5d0b0
 -        let(mut r,mut w)=tokio::io::split(socket);let(tx,mut commands)=mpsc::channel(32);
 +        let ready=if is_execution {
 +            let owned=cleanup.owned();
-+            let rows=t.list_sessions().await?;
-+            let shell=rows.iter().find(|row|row["session_id"].as_u64()==owned.map(u64::from)).and_then(|row|execution::Shell::detect(&row["shell"]));
++            let shell = cleanup.shell();
 +            Message::ReadyExec{session:id,owned,shell}
 +        } else if registry.is_some(){Message::ReadyScoped{session:id,owned:cleanup.owned()}}else{Message::Ready(id)};
 +        write(&mut w,&ready).await?;
@@ -7077,7 +7533,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..6de8e40b2880fd12d9a5d6e92ea5d0b0
          let _reader=super::Abort(tokio::spawn(async move{loop{
              let message=read(&mut r).await;let failed=message.is_err();
              if tx.send(message).await.is_err() || failed{break}
-@@ -63,6 +673,7 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
+@@ -63,6 +672,7 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
                  Message::Input(b)=>t.write(id,&b).await?,Message::Resize(c,r)=>t.resize(id,c,r).await?,Message::Close=>break,
                  _=>return Err("Invalid local terminal command".into()),
              },
@@ -7085,7 +7541,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..6de8e40b2880fd12d9a5d6e92ea5d0b0
              e=output.recv()=>match e{
                  Ok(Event::Output{session,data})if session==id=>write(&mut w,&Message::Output(data)).await?,
                  Ok(Event::Exit{session,code})if session==id=>{write(&mut w,&Message::Exit(code)).await?;break},
-@@ -71,82 +682,1344 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
+@@ -71,82 +681,1344 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
              },
          }}Ok(())
      }.await;

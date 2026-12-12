@@ -64,7 +64,17 @@ printf 'uname -s; exit 7\n' | uu exec linux --stdin --json
 
 默认超时 60 秒，`--timeout` 范围为 1–86400 秒。远端正常完成时保留 0–255 退出码，超时为 124，收到 SIGINT / SIGTERM / SIGHUP 后取消为 130。只有会话清理确认后才返回成功；清理未确认时退出 1，并在 JSON 中标记 `cleanup_confirmed:false`。创建前失败的 `exit_code` 为 `null`。
 
-输出是终端协议合并流，不能分开 stdout / stderr。JSON 返回 `output`、原始 `terminal_output_base64`、`exit_code`、`timed_out`、`cancelled`、`output_truncated`、`cleanup_confirmed` 和本次 `session_id`。默认输出上限 1 MiB，可用 `--output-limit` 设置 1 KiB–16 MiB；超过上限取消并清理。Windows 的终端格式控制可能影响文本排版，不把它当作逐字节 stdout 管道。
+在 Windows 上调用 SSH 等原生程序时，用 `--` 直接传入程序和参数。最后一个参数是服务器 Shell 执行的完整命令。这样能保留命令中的双引号和空格。`--command` 和 `--stdin` 使用所选 Shell 自己的语法与原生参数传递规则。
+
+```sh
+uu exec windows --json -- ssh.exe -T -o BatchMode=yes my-server 'printf "%s\n" "two  spaces"'
+```
+
+Windows 执行结果标为 `output_kind: "separate_pipes"`。普通模式将子进程的 stdout 和 stderr 原样写入对应的本地流。JSON 提供 `stdout`、`stderr` 两个 UTF-8 文本字段，二进制数据或其他编码请读取 `stdout_base64`、`stderr_base64`。兼容字段 `output` 和 `terminal_output_base64` 按控制端收到的数据块顺序合并，`output` 将 CRLF 转为 LF。两个流之间的先后顺序取决于管道读取时机。
+
+POSIX Shell 的结果标为 `output_kind: "merged_terminal"`，`output` 提供去掉终端转义的合并文本，`terminal_output_base64` 保留合并流原始字节。
+
+JSON 同时返回 `exit_code`、`timed_out`、`cancelled`、`output_truncated`、`cleanup_confirmed` 和本次 `session_id`。输出上限按两个流的合计字节数计算，默认为 1 MiB，可用 `--output-limit` 设置 1 KiB–16 MiB。超限时取消并清理。连续执行多条命令时可先用 `uu connect windows` 保持连接，完成后运行 `uu disconnect windows`。
 
 管道脚本最多 64 KiB（UTF-8），参数内脚本 / argv 总计最多 16 KiB，较大脚本请用 `--stdin`。脚本和中间编码仅在内存与终端协议中传递，不另存脚本文件。每次执行创建自己的临时会话，完成、超时或取消均等待远端清理；已有附件会话受到原来的保护。
 

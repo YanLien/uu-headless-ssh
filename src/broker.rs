@@ -228,8 +228,12 @@ pub(crate) fn connections() -> Result<Value, String> {
     if !inspect_directory(&directory)? {
         return Ok(json!({"connections":[],"active_count":0}));
     }
+    enumerate_connections(&directory)
+}
+
+fn enumerate_connections(directory: &Path) -> Result<Value, String> {
     let mut names = std::collections::BTreeSet::new();
-    for entry in std::fs::read_dir(&directory).map_err(|_| "Cannot inspect connections")? {
+    for entry in std::fs::read_dir(directory).map_err(|_| "Cannot inspect connections")? {
         let entry = entry.map_err(|_| "Cannot inspect connection entry")?;
         let path = entry.path();
         if !matches!(
@@ -247,7 +251,11 @@ pub(crate) fn connections() -> Result<Value, String> {
     }
     let mut rows = Vec::new();
     for name in names {
-        let row = inspect_connection(&directory, &name)?;
+        // A broken endpoint must not hide the healthy brokers. Keep the
+        // inspection failure visible without opening an untrusted socket.
+        let row = inspect_connection(directory, &name).unwrap_or_else(|error| {
+            json!({"connection_id":name,"state":"inspection_failed","diagnostic_error":error})
+        });
         if row["state"] != "stopped" || row["stale_socket"] == true {
             rows.push(row);
         }
@@ -420,7 +428,20 @@ fn ensure_with(
     if available(socket)? {
         return Ok(());
     }
-    let mut child = ChildGuard(Some(spawn(&lock)?));
+    // Join rejections are classified by the viewer. In particular, 2007
+    // requires an updated client and cannot be fixed by spawning it again.
+    let result = spawn(&lock).and_then(|child| wait_for_startup(socket, deadline, child));
+    if result.is_err() {
+        // The startup guard has reaped the failed broker. Another thread's
+        // fork may still hold a duplicate until exec closes its descriptors.
+        // Never unlock on success: the running broker inherits this lock.
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+    }
+    result
+}
+
+fn wait_for_startup(socket: &Path, deadline: Instant, child: Child) -> Result<(), String> {
+    let mut child = ChildGuard(Some(child));
     let mut stderr = child
         .child()
         .stderr
@@ -529,6 +550,33 @@ mod tests {
         assert!(require_feature(&path, "exec").is_err());
         service.join().unwrap();
         assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
+    }
+
+    /// A malformed socket path is reported separately from the live peer.
+    #[test]
+    fn one_invalid_socket_does_not_hide_other_connections() {
+        use std::os::unix::net::UnixListener;
+        let directory = Directory::new();
+        let invalid = directory.0.join("aaaaaaaaaaaaaaaaaaaa.sock");
+        std::fs::write(&invalid, b"not a socket").unwrap();
+        let valid = directory.0.join("bbbbbbbbbbbbbbbbbbbb.sock");
+        let listener = UnixListener::bind(&valid).unwrap();
+        std::fs::set_permissions(&valid, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let service = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(receive(&mut stream).unwrap(), json!("Inspect"));
+            let body = br#"{"Snapshot":{"state":"connected"}}"#;
+            stream
+                .write_all(&(body.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(body).unwrap();
+        });
+        let report = enumerate_connections(&directory.0).unwrap();
+        service.join().unwrap();
+        assert_eq!(report["active_count"], 1);
+        assert_eq!(report["connections"][0]["state"], "inspection_failed");
+        assert_eq!(report["connections"][1]["state"], "connected");
+        assert!(inspect_connection(&directory.0, "aaaaaaaaaaaaaaaaaaaa").is_err());
     }
 
     /// This test process can act as a Ping-only fake broker. It inherits the
@@ -737,7 +785,11 @@ mod tests {
         let socket = directory.0.join("terminal.sock");
         let lock = directory.0.join("terminal.lock");
         let children = Children::default();
+        // Model a concurrent fork retaining the same open file description
+        // across this launcher's error path.
+        let mut inherited = None;
         let error = ensure_with(&socket, &lock, Duration::from_secs(3), |file| {
+            inherited = Some(file.try_clone().unwrap());
             children.spawn(file, &socket, true)
         })
         .unwrap_err();
@@ -747,6 +799,38 @@ mod tests {
             unsafe { libc::flock(descriptor.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
+    }
+
+    fn rejected_start(error: &str) -> Result<Child, String> {
+        Command::new("/bin/sh")
+            .args(["-c", "echo \"$1\" >&2; exit 2", "test", error])
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn version_rejection_is_returned_once_in_both_languages() {
+        for message in [
+            "Connection request failed (error 2007)",
+            "当前客户端版本较低，请更新到最新版后再试 (code 2007)",
+            "Update uu-headless (error 2007)",
+        ] {
+            let directory = Directory::new();
+            let mut calls = 0;
+            let error = ensure_with(
+                &directory.0.join("terminal.sock"),
+                &directory.0.join("terminal.lock"),
+                Duration::from_secs(2),
+                |_| {
+                    calls += 1;
+                    rejected_start(message)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error, message);
+            assert_eq!(calls, 1);
+        }
     }
 
     /// A startup timeout stops and reaps only this invocation's child, releasing

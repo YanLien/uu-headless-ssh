@@ -13,13 +13,16 @@ pub const HELP: &str = "uu — 通过 UU 连接远端终端 / Remote terminals o
   uu login                            本机首次登录 / Sign in on this controller\n\
   uu devices [--json]                 查看 UU 设备 / Discover UU devices\n\
   uu targets [--json]                 查看命名目标 / Show configured destinations\n\
-  uu connect [TARGET] [--json]       建立 UU 连接 / Establish a UU connection\n\
-  uu session new TARGET NAME        新建会话分组 / Create a session group\n\
+  uu connect [TARGET] [--json]       列出设备选择或直连 / Pick a device or connect directly\n\
+  uu shell [TARGET]                  创建或接回 default/main / Open or resume default/main\n\
+  uu session new [TARGET] NAME        新建会话分组 / Create a session group\n\
   uu sessions [TARGET] [--json]      列出会话分组 / List session groups\n\
-  uu session close TARGET NAME      结束会话及其终端 / Close a session and its terminals\n\
+  uu session close [TARGET] NAME      结束会话及其终端 / Close a session and its terminals\n\
+  uu terminal new SESSION [--name NAME]  在当前设备创建终端 / Use current device\n\
   uu terminal new TARGET SESSION [NAME]  新建并命名终端 / Create a named terminal\n\
-  uu terminal list TARGET SESSION   列出会话中的终端 / List terminals in a session\n\
-  uu terminal attach TARGET SESSION NAME_OR_ID  接入指定终端 / Attach by name or ID\n\
+  uu terminal list [TARGET] SESSION   列出会话中的终端 / List terminals in a session\n\
+  uu terminal attach [TARGET] SESSION NAME_OR_ID  接入指定终端 / Attach by name or ID\n\
+  uu terminal close SESSION NAME_OR_ID   结束当前设备上的终端 / Close one terminal\n\
   uu terminal close TARGET SESSION NAME_OR_ID... 结束指定终端 / Close terminals\n\
   uu disconnect [TARGET]             关闭空闲共享连接 / Close an idle shared connection\n\
   uu cleanup [TARGET]                清理确认归属的临时终端残留 / Recover owned orphaned terminals\n\
@@ -28,8 +31,8 @@ pub const HELP: &str = "uu — 通过 UU 连接远端终端 / Remote terminals o
   uu status [TARGET] [--json]         本机连接状态 / Inspect local connection\n\
   uu connections [--json]             全部本机连接 / Inspect all local connections\n\
   uu check [TARGET]                   检查连接，返回 JSON / Check connection as JSON\n\n\
-TARGET 可以是配置别名或 UU 设备 ID；省略时使用默认目标。\n\
-TARGET is a configured alias or UU device ID; omitted targets use the default.\n\
+TARGET 为配置别名或 UU 设备 ID。交互连接支持 ↑↓、/ 搜索、R 刷新。省略目标优先用当前连接。\n\
+TARGET is an alias or UU device ID. Interactive connect lists devices. Omitted targets prefer the active connection.\n\
 全局选项 / Global options: --config PATH, --help, --version\n\
 Ctrl+] 分离已接入的保留终端 / Detach from an existing persistent terminal.\n\
 旧入口 new/attach/close/list/terminal 保持兼容，操作未分组的终端 / Legacy flat terminal commands remain compatible.";
@@ -37,6 +40,8 @@ Ctrl+] 分离已接入的保留终端 / Detach from an existing persistent termi
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Connect,
+
+    Shell,
 
     LegacyConnect,
 
@@ -282,10 +287,19 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         ["disconnect", target] => (Action::Disconnect, Some((*target).into())),
         ["devices"] => (Action::Devices, None),
         ["targets"] => (Action::Targets, None),
+        ["shell"] => (Action::Shell, None),
+        ["shell", target] => (Action::Shell, Some((*target).into())),
+        ["session","new",name] => (Action::Session(SessionOperation::New(group(name)?)),None),
+        ["session","close",name] => (Action::Session(SessionOperation::Close(group(name)?)),None),
+        ["terminal","list",name] => (Action::Terminal(TerminalOperation::List(group(name)?)),None),
+        ["terminal","attach",session,id] => (Action::Terminal(TerminalOperation::Attach{session:group(session)?,terminal:terminal_selector(id)?}),None),
+        ["terminal","close",session,id] => (Action::Terminal(TerminalOperation::Close{session:group(session)?,terminals:vec![terminal_selector(id)?]}),None),
         ["session","new",target,name] => (Action::Session(SessionOperation::New(group(name)?)),Some((*target).into())),
         ["session","list"] => (Action::Sessions,None),
         ["session","list",target] => (Action::Sessions,Some((*target).into())),
         ["session","close",target,name] => (Action::Session(SessionOperation::Close(group(name)?)),Some((*target).into())),
+        ["terminal","new",session] => (Action::Terminal(TerminalOperation::New{session:group(session)?,name:None}),None),
+        ["terminal","new",session,"--name",name] => (Action::Terminal(TerminalOperation::New{session:group(session)?,name:Some(terminal_name(name)?)}),None),
         ["terminal","new",target,session] => (Action::Terminal(TerminalOperation::New{session:group(session)?,name:None}),Some((*target).into())),
         ["terminal","new",target,session,name] => (Action::Terminal(TerminalOperation::New{session:group(session)?,name:Some(terminal_name(name)?)}),Some((*target).into())),
         ["terminal","list",target,name] => (Action::Terminal(TerminalOperation::List(group(name)?)),Some((*target).into())),
@@ -575,6 +589,21 @@ fn parse_exec(args: &[String], command_index: usize) -> Result<Options, String> 
 mod tests {
     use super::*;
 
+    /// Device-less controls retain both selectors without treating the group as a target.
+    #[test]
+    fn current_device_shell_and_terminal_operations() {
+        for args in [
+            vec!["shell"],
+            vec!["terminal", "new", "dev", "--name", "main"],
+            vec!["terminal", "attach", "dev", "main"],
+            vec!["terminal", "close", "dev", "main"],
+            vec!["session", "close", "dev"],
+        ] {
+            let words = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert!(parse(&words).unwrap().target.is_none());
+        }
+    }
+
     /// Reject invalid operations before configuration, credentials, or UU IO.
     #[test]
     fn ambiguous_commands_and_invalid_sessions_are_rejected() {
@@ -618,7 +647,7 @@ mod tests {
         assert!(options.json);
         for words in [
             vec!["session", "new", "pc", "../dev"],
-            vec!["terminal", "new", "pc"],
+            vec!["terminal", "new"],
             vec!["terminal", "close", "pc", "dev", "0"],
         ] {
             assert!(parse(

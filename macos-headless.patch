@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 9960dc12cfac5c9d7d7ae6f0b8e6139d94316ec4..223db41038e0a061c28aad43266b02e468a9af8c 100644
+index 244d705..9e26f57 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -22,6 +22,7 @@ required-features = ["native-viewer"]
@@ -11,10 +11,10 @@ index 9960dc12cfac5c9d7d7ae6f0b8e6139d94316ec4..223db41038e0a061c28aad43266b02e4
  viewer-sdl = ["native-viewer", "dep:sdl2", "dep:ab_glyph", "dep:png"]
  wayland = []
 diff --git a/README.en.md b/README.en.md
-index 87ba1905abe07c3412ef2bfddef1051a9449207e..84fadedf961febdc52b5f1b1f25e0a23aab99eeb 100644
+index e4e8477..a220319 100644
 --- a/README.en.md
 +++ b/README.en.md
-@@ -688,3 +688,9 @@ Default OFF: set `UU_VIEWER_NATIVE_GAMEPAD=1` to enable input; `UU_VIEWER_NATIVE
+@@ -858,3 +858,9 @@ Default OFF: set `UU_VIEWER_NATIVE_GAMEPAD=1` to enable input; `UU_VIEWER_NATIVE
  Guide forwarding, multiple controllers and adaptive triggers are unsupported; suspend, forced exit and network recovery are not comprehensively verified.
  One reporting user tested input, phone-hotspot WAN, reconnect and rumble on one Windows/Steam Deck pair.
  See [protocol evidence, design and limits](docs/deckpad-native-gamepad.md).
@@ -25,10 +25,10 @@ index 87ba1905abe07c3412ef2bfddef1051a9449207e..84fadedf961febdc52b5f1b1f25e0a23
 +
 +Live Windows inventories retain `running` after viewer death. V2 records opt only newly owned native Windows ephemeral sessions into process-state recovery, requiring the old owner, matching account/controller and creation identity, plus stable activity on a second inventory. V1 records remain detached-only, and explicit attachment retires ownership. Activity checks do not establish cross-controller attachment exclusion.
 diff --git a/README.md b/README.md
-index d9516818bfdaf05f0977e729f2d3c22d9d154ef3..20ea472bfcb2e9913134ea00ec7d2fc021caba97 100644
+index 8075647..8088538 100644
 --- a/README.md
 +++ b/README.md
-@@ -604,3 +604,9 @@ SDL 控制端可通过现有桌面 CONTROL 通道向 Windows 被控端转发一
+@@ -755,3 +755,9 @@ SDL 控制端可通过现有桌面 CONTROL 通道向 Windows / 本项目 Linux 
  不支持 Guide 键、多手柄和自适应扳机；休眠、强制退出及断网恢复尚未全面验证。
  一名报告用户在一组 Windows + Steam Deck 上测试了输入、手机热点、重连与震动。
  详见[协议证据、设计与限制](docs/deckpad-native-gamepad.md)。
@@ -39,7 +39,7 @@ index d9516818bfdaf05f0977e729f2d3c22d9d154ef3..20ea472bfcb2e9913134ea00ec7d2fc0
 +
 +Windows 实机清单在控制端消失后仍报告 `running`。初始归属清单确认原生 Windows 形状后，版本 2 记录仅为本工具新建临时会话启用进程状态恢复：要求旧后台、同身份与创建时间，并复查稳定的最近活动。旧版记录保持 `detached_only`，显式接回的任务解除记录；无跨控制端接入查询保证。
 diff --git a/build.rs b/build.rs
-index 6a4073c9ca5013dc6a2b459c82aa3960a60e09b7..a6561ee1efebb387e47eacd4e3b3572eb237fb94 100644
+index 0c3b0aa..9f17fd2 100644
 --- a/build.rs
 +++ b/build.rs
 @@ -1,4 +1,10 @@
@@ -54,12 +54,12 @@ index 6a4073c9ca5013dc6a2b459c82aa3960a60e09b7..a6561ee1efebb387e47eacd4e3b3572e
      println!("cargo:rerun-if-changed=c_engine/wayland_transform.h");
      println!("cargo:rerun-if-changed=c_engine/portal_clipboard.inc");
 diff --git a/src/auth.rs b/src/auth.rs
-index 13302ad2099aa7c3f734997e0b9c95d387f51e45..431d5413ba9052ffc448ffcdd0e9b28982a5625d 100644
+index c9f30eb..c350d68 100644
 --- a/src/auth.rs
 +++ b/src/auth.rs
-@@ -59,8 +59,10 @@ impl Credentials {
-             system_id: get("system_id"), token: get("token"), csrf: get("csrf"),
+@@ -62,8 +62,10 @@ impl Credentials {
              sign_key: Some(get("sign_key")).filter(|k| !k.is_empty()).unwrap_or_else(|| DEFAULT_SIGN_KEY.into()),
+             base_url: crate::config::custom_base_url_in(file)?,
          };
 +        // Official macOS logins may have an empty system_id claim. The signed
 +        // request builder already omits identifiers that are not present.
@@ -70,7 +70,7 @@ index 13302ad2099aa7c3f734997e0b9c95d387f51e45..431d5413ba9052ffc448ffcdd0e9b289
          if missing.is_empty() { Ok(creds) } else { Err(format!("missing credential settings: {}", missing.join(", "))) }
      }
 diff --git a/src/login.rs b/src/login.rs
-index 960e3bdd6be06cc4d88ca38ec2de7fb6db79e99c..7a1b0b303e10facdc612d6156a209e51f4a26383 100644
+index 7dc3587..e3ae573 100644
 --- a/src/login.rs
 +++ b/src/login.rs
 @@ -16,8 +16,7 @@ use std::time::Duration;
@@ -162,7 +162,7 @@ index 960e3bdd6be06cc4d88ca38ec2de7fb6db79e99c..7a1b0b303e10facdc612d6156a209e51
      if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
          return Err("another login is already in progress (login window already open)".into());
      }
-@@ -278,10 +303,12 @@ pub fn prepare_identity() -> Result<(Value, Credentials), String> {
+@@ -288,10 +313,12 @@ pub fn prepare_identity() -> Result<(Value, Credentials), String> {
  struct IdentityLock(std::fs::File);
  impl IdentityLock {
      fn acquire() -> Result<Self, String> {
@@ -177,7 +177,7 @@ index 960e3bdd6be06cc4d88ca38ec2de7fb6db79e99c..7a1b0b303e10facdc612d6156a209e51
          if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 { return Err("Cannot lock the device identity".into()) }
          Ok(Self(file))
      }
-@@ -346,6 +373,7 @@ pub(crate) async fn flow(ui: &LoginUi) -> Result<String, String> {
+@@ -356,6 +383,7 @@ pub(crate) async fn flow(ui: &LoginUi) -> Result<String, String> {
              ui.qr(&rgba, edge);
              ui.status(crate::i18n::s("等待扫码…","Waiting for scan…"), Tone::Info);
          }
@@ -185,7 +185,7 @@ index 960e3bdd6be06cc4d88ca38ec2de7fb6db79e99c..7a1b0b303e10facdc612d6156a209e51
          if let Some(path)=std::env::var_os("UU_LOGIN_QR_PNG") {
              use std::io::Write;
              use std::os::unix::fs::OpenOptionsExt;
-@@ -453,6 +481,74 @@ async fn wait_for_refresh(ui: &LoginUi, reason: &str) {
+@@ -467,6 +495,74 @@ async fn wait_for_refresh(ui: &LoginUi, reason: &str) {
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -260,9 +260,36 @@ index 960e3bdd6be06cc4d88ca38ec2de7fb6db79e99c..7a1b0b303e10facdc612d6156a209e51
      #[test]
      fn qr_poll_keeps_waiting_scanned_and_confirmed_distinct() {
          let reply = |status| json!({"code": 0, "data": {"status": status}});
+diff --git a/src/viewer/api.rs b/src/viewer/api.rs
+index ee744f6..1080807 100644
+--- a/src/viewer/api.rs
++++ b/src/viewer/api.rs
+@@ -38,6 +38,9 @@ impl std::fmt::Display for Error {
+     // The server's short message is user-facing (e.g. 2002 「被控端正在被远控中，无法发起连接」).
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         match self {
++            Error::Api(2007, _) => f.write_str(crate::i18n::s(
++                "UU 拒绝了旧版客户端。请更新 uu-headless 并重新构建内置后端（错误码 2007）",
++                "UU rejected an outdated client. Update uu-headless and rebuild its bundled viewer (error 2007)")),
+             // Observed 2002: the target already has a controller (another viewer, a phone).
+             Error::Api(2002, _) => f.write_str(crate::i18n::s("被控端正在被远控中，无法发起连接（错误码 2002）",
+                 "This computer is already being controlled from another device; disconnect there and try again (error 2002)")),
+@@ -261,6 +264,12 @@ mod tests {
+         assert_eq!(parse_share(200,json!({"code":0,"msg":"","data":{}}),&[]).err().unwrap(),Error::InvalidResponse);
+     }
+     #[test]
++    fn version_rejection_identifies_the_bundled_client() {
++        let message = Error::Api(2007, "private fixture".into()).to_string();
++        assert!(message.contains("uu-headless") && message.contains("2007"));
++        assert!(!message.contains("private fixture"));
++    }
++    #[test]
+     fn join_schema_defaults_required_types_and_error_policy() {
+         let fixture: Value = serde_json::from_str(include_str!("../../tests/fixtures/viewer/join.json")).unwrap();
+         let data = parse_join(200, fixture.clone()).unwrap();
 diff --git a/src/viewer/devices.rs b/src/viewer/devices.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b588f5831947d0c2caecd1666e17d04a261491f8
+index 0000000..b588f58
 --- /dev/null
 +++ b/src/viewer/devices.rs
 @@ -0,0 +1,75 @@
@@ -342,7 +369,7 @@ index 0000000000000000000000000000000000000000..b588f5831947d0c2caecd1666e17d04a
 +    }
 +}
 diff --git a/src/viewer/mod.rs b/src/viewer/mod.rs
-index 608ace38895eb614442f314452f766f4ae4e4a7a..51266028ca50cde35dcbd69c9f25f8e39e7d34cf 100644
+index 67ff950..c1f0e87 100644
 --- a/src/viewer/mod.rs
 +++ b/src/viewer/mod.rs
 @@ -1,5 +1,6 @@
@@ -353,7 +380,7 @@ index 608ace38895eb614442f314452f766f4ae4e4a7a..51266028ca50cde35dcbd69c9f25f8e3
  pub mod wire;
  pub mod signal;
 diff --git a/src/viewer/session.rs b/src/viewer/session.rs
-index e850812138da1cb686b488a7c43bdc9ff84fb4c6..0e9e9c575f20037f409ae0fc7f041f1f563ef4f2 100644
+index c0f7015..435fc80 100644
 --- a/src/viewer/session.rs
 +++ b/src/viewer/session.rs
 @@ -4,6 +4,23 @@ use std::{sync::atomic::Ordering,time::Duration};
@@ -404,7 +431,7 @@ index e850812138da1cb686b488a7c43bdc9ff84fb4c6..0e9e9c575f20037f409ae0fc7f041f1f
                      _=>{},
                  }
 diff --git a/src/viewer/signal.rs b/src/viewer/signal.rs
-index b87d872b959209dac4e126a1892312e8a9cd267a..0948a70035145af62e4c556b5ebbd16a92c79d4d 100644
+index 295ef38..8e9f4c6 100644
 --- a/src/viewer/signal.rs
 +++ b/src/viewer/signal.rs
 @@ -1,17 +1,39 @@
@@ -522,18 +549,7 @@ index b87d872b959209dac4e126a1892312e8a9cd267a..0948a70035145af62e4c556b5ebbd16a
      pub async fn control(&mut self, header:Value, app_data:Vec<u8>, timeout:Duration)->Result<Value,String> {
          self.next_ack+=1;let id=self.next_ack;
          self.send(Message::Text(format!("451-{id}{}",serde_json::json!(["control",header])))).await?;
-@@ -48,6 +112,10 @@ impl Signal {
-             loop {
-                 match self.packet().await? {
-                     Packet::Ack(ack,value) if ack==id=> {
-+                        // Concurrent connection failures need a structural
-+                        // diagnostic without exposing room or TURN credentials.
-+                        log::info!("Viewer control acknowledgement: success={} body_keys={:?}",
-+                            value.get(0).and_then(Value::as_str)==Some("success"),value.get(1).and_then(Value::as_object).map(|body|body.keys().collect::<Vec<_>>()));
-                         let a=value.as_array().ok_or("Invalid control acknowledgement")?;
-                         if a.len()!=2 || a[0].as_str()!=Some("success") || !a[1].is_object() {return Err("Control refused or malformed acknowledgement".into())}
-                         return Ok(a[1].clone());
-@@ -61,64 +129,66 @@ impl Signal {
+@@ -59,64 +123,66 @@ impl Signal {
              }
          }).await.map_err(|_|"Control acknowledgement timed out")?
      }
@@ -641,7 +657,7 @@ index b87d872b959209dac4e126a1892312e8a9cd267a..0948a70035145af62e4c556b5ebbd16a
                  // Type, short prefix and length only, to see what else the room delivers.
                  Some(Ok(Message::Text(t)))=>log::info!("Viewer signaling frame ignored: text prefix={} bytes={}",t.chars().take(3).collect::<String>(),t.len()),
                  Some(Ok(Message::Binary(b)))=>log::info!("Viewer signaling frame ignored: binary bytes={}",b.len()),
-@@ -126,11 +196,242 @@ impl Signal {
+@@ -124,13 +190,17 @@ impl Signal {
              }
          }
      }
@@ -657,6 +673,12 @@ index b87d872b959209dac4e126a1892312e8a9cd267a..0948a70035145af62e4c556b5ebbd16a
  }
 +
  enum Packet { Ack(u64,Value), Event(Value) }
+ 
+ // Control acknowledgement: ["success", {...}] or a structured refusal ["fail", {"code": N, "msg": "..."}]
+@@ -171,3 +241,230 @@ mod control_ack_tests {
+         assert!(control_ack(&json!({})).is_err());
+     }
+ }
 +
 +/// A Socket.IO binary packet spans a JSON header and subsequent binary frames.
 +/// Its contents stay private; diagnostics expose only the attachment count.
@@ -885,7 +907,7 @@ index b87d872b959209dac4e126a1892312e8a9cd267a..0948a70035145af62e4c556b5ebbd16a
 +    }
 +}
 diff --git a/src/viewer/tests.rs b/src/viewer/tests.rs
-index 5cc95bb0116d52c45997e1ee050ae71dc18630a1..bee77f48d62a94badd5501c4949eb2f2ff158028 100644
+index 5cc95bb..bee77f4 100644
 --- a/src/viewer/tests.rs
 +++ b/src/viewer/tests.rs
 @@ -60,6 +60,93 @@ async fn websocket_control_ack_framing_heartbeat_failure_and_timeout() {
@@ -1022,11 +1044,16 @@ index 5cc95bb0116d52c45997e1ee050ae71dc18630a1..bee77f48d62a94badd5501c4949eb2f2
  async fn opus_and_video_tracks_are_received_independently_in_memory() {
      tokio::time::timeout(Duration::from_secs(10),async {
 diff --git a/src/viewer/tools/cli.rs b/src/viewer/tools/cli.rs
-index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d109d91f068 100644
+index f574e4f..85e6da1 100644
 --- a/src/viewer/tools/cli.rs
 +++ b/src/viewer/tools/cli.rs
-@@ -1,73 +1,330 @@
+@@ -1,73 +1,373 @@
  //! Command-line adapters; terminal output is intentional user output, never a log.
++mod selection;
++
++pub(crate) use selection::Paste;
++use selection::Selection;
++
  use super::*;
 -use std::os::fd::AsRawFd;
 +use std::os::fd::{AsRawFd, FromRawFd};
@@ -1037,6 +1064,8 @@ index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d10
 +    fd: i32,
 +
 +    saved: libc::termios,
++
++    selection: Option<Selection>,
 +}
 +
  impl Tty {
@@ -1056,23 +1085,46 @@ index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d10
 +        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
 +            return Err("Cannot set terminal raw mode".into());
 +        }
-+        Ok(Self { fd, saved })
++        let local_mouse = match std::env::var("UU_TERMINAL_MOUSE").as_deref() {
++            Ok("remote") => false,
++            Ok("local") => true,
++            _ => cfg!(target_os = "macos"),
++        };
++        let selection = (local_mouse && unsafe { libc::isatty(1) } == 1).then(Selection::default);
++        if selection.is_some() {
++            Self::reset_selection_modes();
++        }
++        Ok(Self {
++            fd,
++            saved,
++            selection,
++        })
++    }
++
++    /// A detached shell can leave mouse reporting or paste wrappers enabled
++    /// for the next attachment even though its line editor never requested them.
++    fn reset_selection_modes() {
++        use std::io::Write;
++        let mut stdout = std::io::stdout().lock();
++        let _ = stdout.write_all(b"[?9;1000;1001;1002;1003;1005;1006;1015;1016;2004l");
++        let _ = stdout.flush();
 +    }
 +}
 +
 +impl Drop for Tty {
 +    fn drop(&mut self) {
++        if self.selection.is_some() {
++            Self::reset_selection_modes();
++            use std::io::Write;
++            let mut stdout = std::io::stdout().lock();
++            let _ = stdout.write_all(b"\x1b[?1004l\x1b[?9001l\x1b[?1049l\x1b[?25h\x1b[0m");
++            let _ = stdout.flush();
++        }
 +        unsafe {
 +            libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
 +        }
-     }
- }
--impl Drop for Tty {fn drop(&mut self){unsafe{libc::tcsetattr(self.fd,libc::TCSANOW,&self.saved);}}}
--pub fn size()->(u16,u16){let mut w:libc::winsize=unsafe{std::mem::zeroed()};if unsafe{libc::ioctl(0,libc::TIOCGWINSZ as _,&mut w)}==0{(w.ws_col.max(1),w.ws_row.max(1))}else{(80,24)}}
--pub async fn terminal(io:Transport,rx:mpsc::Receiver<Packet>,session:Option<u32>)->Result<(),String>{
--    let(t,output)=terminal::Terminal::new(io,rx);t.check_env().await?;
--    let(c,r)=size();let id=match session{Some(id)=>t.attach(id,c,r).await?,None=>t.open(c,r).await?};
--    let result=terminal_loop(&t,output,id).await;let _=t.close(id).await;result
++    }
++}
 +
 +/// Piped SSH input needs no synthetic PTY. Restore the shared descriptor flags
 +/// on exit because dup() retains the caller's original open-file description.
@@ -1119,8 +1171,14 @@ index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d10
 +                libc::fcntl(self.file.as_raw_fd(), libc::F_SETFL, flags);
 +            }
 +        }
-+    }
+     }
  }
+-impl Drop for Tty {fn drop(&mut self){unsafe{libc::tcsetattr(self.fd,libc::TCSANOW,&self.saved);}}}
+-pub fn size()->(u16,u16){let mut w:libc::winsize=unsafe{std::mem::zeroed()};if unsafe{libc::ioctl(0,libc::TIOCGWINSZ as _,&mut w)}==0{(w.ws_col.max(1),w.ws_row.max(1))}else{(80,24)}}
+-pub async fn terminal(io:Transport,rx:mpsc::Receiver<Packet>,session:Option<u32>)->Result<(),String>{
+-    let(t,output)=terminal::Terminal::new(io,rx);t.check_env().await?;
+-    let(c,r)=size();let id=match session{Some(id)=>t.attach(id,c,r).await?,None=>t.open(c,r).await?};
+-    let result=terminal_loop(&t,output,id).await;let _=t.close(id).await;result
 +
 +pub fn size() -> (u16, u16) {
 +    let mut w: libc::winsize = unsafe { std::mem::zeroed() };
@@ -1129,7 +1187,7 @@ index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d10
 +    } else {
 +        (80, 24)
 +    }
-+}
+ }
 +
 +pub async fn terminal(
 +    io: Transport,
@@ -1194,16 +1252,18 @@ index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d10
 +
 +/// Ctrl+] ends the local attachment, including for an existing session. Consume
 +/// it here so the shell cannot receive the detach key as remote input.
-+pub async fn forward_terminal_input(
++pub(crate) async fn forward_terminal_input(
 +    t: &impl TerminalInput,
 +    id: u32,
 +    data: &[u8],
++    paste: &mut Paste,
 +) -> Result<bool, String> {
-+    if data.is_empty() || data.contains(&0x1d) {
-+        return Ok(false);
++    let detach = paste.detach_position(data);
++    let input = &data[..detach.unwrap_or(data.len())];
++    if !input.is_empty() {
++        t.write(id, input).await?;
 +    }
-+    t.write(id, data).await?;
-+    Ok(true)
++    Ok(!data.is_empty() && detach.is_none())
 +}
 +
 +/// Keep reads cancellable when the remote session exits. macOS does not let
@@ -1239,7 +1299,7 @@ index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d10
 +) -> Result<Option<serde_json::Value>, String> {
 +    let check = ssh.as_ref().is_some_and(|session| session.check);
 +    let local_tty = unsafe { libc::isatty(0) } == 1;
-+    let _tty = if check || ssh.is_some() && !local_tty {
++    let mut tty = if check || ssh.is_some() && !local_tty {
 +        None
 +    } else {
 +        Some(Tty::raw()?)
@@ -1249,6 +1309,7 @@ index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d10
 +    } else {
 +        Some(LocalInput::open(local_tty)?)
 +    };
++    let mut paste = Paste::default();
 +    let mut stdout = tokio::io::stdout();
 +    let mut buf = vec![0; 16 * 1024];
 +    let mut resize = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
@@ -1269,7 +1330,7 @@ index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d10
 +            }
 +            n = async { read_tty(&mut input.as_mut().unwrap().file, &mut buf).await }, if input.is_some() => {
 +                let n = n.map_err(|_| "TTY read failed")?;
-+                if !forward_terminal_input(t, id, &buf[..n]).await? { break; }
++                if !forward_terminal_input(t, id, &buf[..n], &mut paste).await? { break; }
 +            }
 +            _ = resize.recv(), if !check => {
 +                let (cols, rows) = size();
@@ -1283,6 +1344,10 @@ index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d10
 +                        }
 +                    }
 +                    if !check {
++                        let data = match tty.as_mut().and_then(|tty| tty.selection.as_mut()) {
++                            Some(selection) => selection.filter(data),
++                            None => data,
++                        };
 +                        stdout.write_all(&data).await.map_err(|_| "TTY write failed")?;
 +                        stdout.flush().await.map_err(|_| "TTY flush failed")?;
 +                    }
@@ -1413,9 +1478,151 @@ index f574e4fbe66ccbbc662bccae2db9502379d9d638..ce5da211494ae58d9130170d510b3d10
 +    }
 +    Ok(())
  }
+diff --git a/src/viewer/tools/cli/selection.rs b/src/viewer/tools/cli/selection.rs
+new file mode 100644
+index 0000000..107cb36
+--- /dev/null
++++ b/src/viewer/tools/cli/selection.rs
+@@ -0,0 +1,136 @@
++//! Local terminal selection and paste boundaries are independent of UU frames.
++
++/// A remote DECSET for mouse reporting routes drags to the remote application
++/// before a local terminal can select text. Keep unrelated modes in the same
++/// request, especially bracketed paste (2004) and alternate screen (1049).
++#[derive(Default)]
++pub(super) struct Selection {
++    pending: Vec<u8>,
++}
++
++impl Selection {
++    pub fn filter(&mut self, data: Vec<u8>) -> Vec<u8> {
++        const PREFIX: &[u8] = b"\x1b[?";
++        if self.pending.is_empty() && !data.contains(&0x1b) {
++            return data;
++        }
++        let mut output = Vec::with_capacity(data.len());
++        for byte in data {
++            if byte == 0x1b {
++                output.append(&mut self.pending);
++                self.pending.push(byte);
++                continue;
++            }
++            if self.pending.is_empty() {
++                output.push(byte);
++                continue;
++            }
++            if self.pending.len() < PREFIX.len() {
++                self.pending.push(byte);
++                if !PREFIX.starts_with(&self.pending) {
++                    output.append(&mut self.pending);
++                }
++                continue;
++            }
++            if (byte.is_ascii_digit() || byte == b';') && self.pending.len() < 128 {
++                self.pending.push(byte);
++                continue;
++            }
++            if byte != b'h' {
++                output.append(&mut self.pending);
++                output.push(byte);
++                continue;
++            }
++
++            let modes = self.pending[PREFIX.len()..].split(|&c| c == b';');
++            let mut first = true;
++            for mode in modes {
++                match mode {
++                    b"9" | b"1000" | b"1001" | b"1002" | b"1003" | b"1005" | b"1006" | b"1015"
++                    | b"1016" => continue,
++                    _ => {}
++                }
++                output.extend_from_slice(if first { PREFIX } else { b";" });
++                output.extend_from_slice(mode);
++                first = false;
++            }
++            if !first {
++                output.push(byte);
++            }
++            self.pending.clear();
++        }
++        output
++    }
++}
++
++/// Track the local terminal's bracketed paste without buffering user input.
++/// Forward the delimiters to the application that requested them.
++#[derive(Default)]
++pub(crate) struct Paste {
++    active: bool,
++
++    matched: usize,
++}
++
++impl Paste {
++    pub fn detach_position(&mut self, bytes: &[u8]) -> Option<usize> {
++        for (index, &byte) in bytes.iter().enumerate() {
++            if byte == 0x1d && !self.active {
++                return Some(index);
++            }
++            let delimiter = if self.active {
++                b"\x1b[201~"
++            } else {
++                b"\x1b[200~"
++            };
++            if byte == delimiter[self.matched] {
++                self.matched += 1;
++                if self.matched == delimiter.len() {
++                    self.active = !self.active;
++                    self.matched = 0;
++                }
++            } else {
++                self.matched = usize::from(byte == 0x1b);
++            }
++        }
++        None
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Repaint boundaries can split the ESC, the mode number or the final byte.
++    #[test]
++    fn mouse_tracking_does_not_hide_text_or_consume_other_modes() {
++        let screen = b"\x1b[?1002;2004;1006h\x1b[32mword\x1b[0m\x1b[?1003h\x1b[?2004l";
++        let expected = b"\x1b[?2004h\x1b[32mword\x1b[0m\x1b[?2004l";
++        for size in 1..=screen.len() {
++            let mut selection = Selection::default();
++            let visible: Vec<_> = screen
++                .chunks(size)
++                .flat_map(|chunk| selection.filter(chunk.to_vec()))
++                .collect();
++            assert_eq!(visible, expected);
++        }
++    }
++
++    /// Ctrl+] is literal in a paste, and detaches immediately after its end.
++    #[test]
++    fn pasted_control_bytes_and_utf8_survive_arbitrary_splits() {
++        let input = "\x1b[200~中文  a\nb\x1d\x1b[201~\x1d".as_bytes();
++        for size in 1..=input.len() {
++            let mut paste = Paste::default();
++            let mut sent = 0;
++            for chunk in input.chunks(size) {
++                if let Some(end) = paste.detach_position(chunk) {
++                    sent += end;
++                    break;
++                }
++                sent += chunk.len();
++            }
++            assert_eq!(sent, input.len() - 1);
++        }
++    }
++}
 diff --git a/src/viewer/tools/execution.rs b/src/viewer/tools/execution.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..f02e4b11a025e58fcbdc795af584811d8b936577
+index 0000000..f02e4b1
 --- /dev/null
 +++ b/src/viewer/tools/execution.rs
 @@ -0,0 +1,818 @@
@@ -2239,7 +2446,7 @@ index 0000000000000000000000000000000000000000..f02e4b11a025e58fcbdc795af584811d
 +mod tests;
 diff --git a/src/viewer/tools/execution/tests.rs b/src/viewer/tools/execution/tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3247fafe8b29835b017a12e088b3166be62ae740
+index 0000000..3247faf
 --- /dev/null
 +++ b/src/viewer/tools/execution/tests.rs
 @@ -0,0 +1,328 @@
@@ -2573,7 +2780,7 @@ index 0000000000000000000000000000000000000000..3247fafe8b29835b017a12e088b3166b
 +}
 diff --git a/src/viewer/tools/execution/windows.ps1 b/src/viewer/tools/execution/windows.ps1
 new file mode 100644
-index 0000000000000000000000000000000000000000..819558e2ea9ecb83f53bed7162ef2606d8892a21
+index 0000000..819558e
 --- /dev/null
 +++ b/src/viewer/tools/execution/windows.ps1
 @@ -0,0 +1,94 @@
@@ -2673,7 +2880,7 @@ index 0000000000000000000000000000000000000000..819558e2ea9ecb83f53bed7162ef2606
 +}
 diff --git a/src/viewer/tools/execution/windows.rs b/src/viewer/tools/execution/windows.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..cf2bd7bce918a87137976dbf2e11818ea1a0c8a9
+index 0000000..cf2bd7b
 --- /dev/null
 +++ b/src/viewer/tools/execution/windows.rs
 @@ -0,0 +1,250 @@
@@ -2929,7 +3136,7 @@ index 0000000000000000000000000000000000000000..cf2bd7bce918a87137976dbf2e11818e
 +}
 diff --git a/src/viewer/tools/file_ipc.rs b/src/viewer/tools/file_ipc.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..323bc4dd15d71ed8f6e10a1da4631415eaaf6220
+index 0000000..323bc4d
 --- /dev/null
 +++ b/src/viewer/tools/file_ipc.rs
 @@ -0,0 +1,378 @@
@@ -3313,7 +3520,7 @@ index 0000000000000000000000000000000000000000..323bc4dd15d71ed8f6e10a1da4631415
 +mod tests;
 diff --git a/src/viewer/tools/file_ipc/tests.rs b/src/viewer/tools/file_ipc/tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..877f179535dd31e5f31260ccf1d1fdc49b22cca2
+index 0000000..877f179
 --- /dev/null
 +++ b/src/viewer/tools/file_ipc/tests.rs
 @@ -0,0 +1,224 @@
@@ -3542,7 +3749,7 @@ index 0000000000000000000000000000000000000000..877f179535dd31e5f31260ccf1d1fdc4
 +    assert!(service.finish().await);
 +}
 diff --git a/src/viewer/tools/files.rs b/src/viewer/tools/files.rs
-index 997046445afab2ff76fb5a8e62f9fd8a9fa5f8c2..1174559d84ada2036ce901a2fe8be18f80298dc4 100644
+index 9970464..1174559 100644
 --- a/src/viewer/tools/files.rs
 +++ b/src/viewer/tools/files.rs
 @@ -21,7 +21,7 @@ pub fn inflate(data:&[u8])->Result<Vec<u8>,String>{
@@ -3640,7 +3847,7 @@ index 997046445afab2ff76fb5a8e62f9fd8a9fa5f8c2..1174559d84ada2036ce901a2fe8be18f
                      if let Some(mut d)=open.remove(&index){
 diff --git a/src/viewer/tools/groups.rs b/src/viewer/tools/groups.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..c7c27f064fe59b207f5e41939c8d63ab2d668963
+index 0000000..c7c27f0
 --- /dev/null
 +++ b/src/viewer/tools/groups.rs
 @@ -0,0 +1,625 @@
@@ -4271,7 +4478,7 @@ index 0000000000000000000000000000000000000000..c7c27f064fe59b207f5e41939c8d63ab
 +mod tests;
 diff --git a/src/viewer/tools/groups/tests.rs b/src/viewer/tools/groups/tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1fe41980b8f43e8dcbff7d31b63e9b86b880148d
+index 0000000..1fe4198
 --- /dev/null
 +++ b/src/viewer/tools/groups/tests.rs
 @@ -0,0 +1,359 @@
@@ -4636,10 +4843,10 @@ index 0000000000000000000000000000000000000000..1fe41980b8f43e8dcbff7d31b63e9b86
 +}
 diff --git a/src/viewer/tools/lifecycle.rs b/src/viewer/tools/lifecycle.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a624e8e21c053ff464319bb0f5cba899f57f43e7
+index 0000000..4894805
 --- /dev/null
 +++ b/src/viewer/tools/lifecycle.rs
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,417 @@
 +//! A terminal created for one command belongs to that command. Keep cleanup
 +//! outside its cancellable I/O future so signaling errors cannot skip deletion.
 +use super::{
@@ -4705,6 +4912,22 @@ index 0000000000000000000000000000000000000000..a624e8e21c053ff464319bb0f5cba899
 +                .filter(|id| *id != 0)
 +        })
 +        .collect()
++}
++
++/// A reused ID belongs to a different process. If the host originally
++/// supplied a timestamp, a missing timestamp on recheck is inconclusive.
++fn still_owned(rows: &[Value], id: u32, created: Option<u64>) -> Result<bool, String> {
++    let mut candidates = rows.iter().filter(|row| row["session_id"] == id);
++    let Some(row) = candidates.next() else { return Ok(false) };
++    if candidates.next().is_some() {
++        return Err("Ambiguous terminal inventory".into());
++    }
++    match created {
++        None => Ok(true),
++        Some(stamp) => row["created_at_ms"].as_u64().filter(|n| *n > 0)
++            .map(|actual| actual == stamp)
++            .ok_or_else(|| "Cannot verify original terminal creation time".into()),
++    }
 +}
 +
 +impl Cleanup {
@@ -4867,7 +5090,7 @@ index 0000000000000000000000000000000000000000..a624e8e21c053ff464319bb0f5cba899
 +            .and_then(|tracked| Some((tracked.terminal.clone(), tracked.wire?, tracked.owned?)))
 +            .ok_or("Cannot preserve an unconfirmed terminal session")?;
 +        terminal.detach(wire).await?;
-+        if !ids(&terminal.list_sessions().await?).contains(&owned) {
++        if !still_owned(&terminal.list_sessions().await?, owned, self.creation_time())? {
 +            return Err(
 +                "新会话已结束，未保留 / The new terminal session ended before preservation".into(),
 +            );
@@ -4900,9 +5123,9 @@ index 0000000000000000000000000000000000000000..a624e8e21c053ff464319bb0f5cba899
 +                terminal.detach(id).await?;
 +            }
 +        } else if let Some(id) = owned {
-+            if ids(&terminal.list_sessions().await?).contains(&id) {
++            if still_owned(&terminal.list_sessions().await?, id, self.creation_time())? {
 +                if let Err(error) = terminal.kill(id).await {
-+                    if ids(&terminal.list_sessions().await?).contains(&id) {
++                    if still_owned(&terminal.list_sessions().await?, id, self.creation_time())? {
 +                        return Err(error);
 +                    }
 +                }
@@ -5021,8 +5244,28 @@ index 0000000000000000000000000000000000000000..a624e8e21c053ff464319bb0f5cba899
 +        Ok(())
 +    }
 +}
++
++#[cfg(test)]
++mod identity_tests {
++    use super::*;
++    use serde_json::json;
++
++    /// Verify the original time before both preservation and cancellation.
++    #[test]
++    fn reused_and_ambiguous_terminal_ids_cannot_be_cleaned_as_owned() {
++        let original = json!({"session_id":9,"created_at_ms":100});
++        let replacement = json!({"session_id":9,"created_at_ms":200});
++        let check = |rows: &[Value]| still_owned(rows, 9, Some(100));
++
++        assert!(check(std::slice::from_ref(&original)).unwrap());
++        assert!(!check(std::slice::from_ref(&replacement)).unwrap());
++        assert!(!check(&[]).unwrap());
++        assert!(check(&[json!({"session_id":9})]).is_err());
++        assert!(check(&[original, replacement]).is_err());
++    }
++}
 diff --git a/src/viewer/tools/mod.rs b/src/viewer/tools/mod.rs
-index 3fa50362e2245f13bb05859a441eb27b14fa6579..62ae3415cef0e8372ac49c8d1fe96fc60b3543da 100644
+index 3fa5036..62ae341 100644
 --- a/src/viewer/tools/mod.rs
 +++ b/src/viewer/tools/mod.rs
 @@ -1,9 +1,15 @@
@@ -5043,7 +5286,7 @@ index 3fa50362e2245f13bb05859a441eb27b14fa6579..62ae3415cef0e8372ac49c8d1fe96fc6
  use crate::protocol::{decode_wire,WireValue};
 diff --git a/src/viewer/tools/recovery.rs b/src/viewer/tools/recovery.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0c30c16ca3eb97b320966a2927028fd16e29b320
+index 0000000..0c30c16
 --- /dev/null
 +++ b/src/viewer/tools/recovery.rs
 @@ -0,0 +1,610 @@
@@ -5659,7 +5902,7 @@ index 0000000000000000000000000000000000000000..0c30c16ca3eb97b320966a2927028fd1
 +mod tests;
 diff --git a/src/viewer/tools/recovery/tests.rs b/src/viewer/tools/recovery/tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6e95e05e7560b76ecdfda5db0bf7e070a0a449ad
+index 0000000..6e95e05
 --- /dev/null
 +++ b/src/viewer/tools/recovery/tests.rs
 @@ -0,0 +1,561 @@
@@ -6226,7 +6469,7 @@ index 0000000000000000000000000000000000000000..6e95e05e7560b76ecdfda5db0bf7e070
 +}
 diff --git a/src/viewer/tools/ssh.rs b/src/viewer/tools/ssh.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..68885f073c27ecd0e006fb77ff92981bdceb3993
+index 0000000..68885f0
 --- /dev/null
 +++ b/src/viewer/tools/ssh.rs
 @@ -0,0 +1,379 @@
@@ -6610,7 +6853,7 @@ index 0000000000000000000000000000000000000000..68885f073c27ecd0e006fb77ff92981b
 +    }
 +}
 diff --git a/src/viewer/tools/terminal.rs b/src/viewer/tools/terminal.rs
-index 6af986b358655efbf69a2945fba7c6f5374418ee..4a818da598470e2b4c3600252e0e73d2b5e4d04d 100644
+index 6af986b..4a818da 100644
 --- a/src/viewer/tools/terminal.rs
 +++ b/src/viewer/tools/terminal.rs
 @@ -1,10 +1,11 @@
@@ -6811,10 +7054,10 @@ index 6af986b358655efbf69a2945fba7c6f5374418ee..4a818da598470e2b4c3600252e0e73d2
  }
  
 diff --git a/src/viewer/tools/terminal_ipc.rs b/src/viewer/tools/terminal_ipc.rs
-index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a6e54584c 100644
+index addf567..2ed8a33 100644
 --- a/src/viewer/tools/terminal_ipc.rs
 +++ b/src/viewer/tools/terminal_ipc.rs
-@@ -1,59 +1,668 @@
+@@ -1,59 +1,741 @@
 -//! Local TTY clients share the list process's Terminal; no cloud credentials cross IPC.
 -use super::{terminal::{Terminal,Event},cli};
 -use std::{path::{Path,PathBuf},sync::Arc};
@@ -6862,6 +7105,8 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
 +
 +    Connected,
 +
++    EnsureShell,
++
 +    Group(super::groups::Request),
 +
 +    GroupResult(serde_json::Value),
@@ -6870,6 +7115,20 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
 +        name: String,
 +
 +        terminal_id: u32,
++
++        cols: u16,
++
++        rows: u16,
++    },
++
++    AttachVerified {
++        name: String,
++
++        group_id: String,
++
++        terminal_id: u32,
++
++        created_at_ms: u64,
 +
 +        cols: u16,
 +
@@ -7166,7 +7425,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
 +                                let _=write(&mut socket,&Message::Snapshot(snapshot)).await;
 +                            },
 +                            Ok(Ok(Message::Features))=>{
-+                                let _=write(&mut socket,&Message::Capabilities(serde_json::json!({"protocol_version":1,"exec":true,"files":files.is_some(),"remove_file":files.is_some(),"status":true,"session_create":true,"terminal_multiplexing":true,"session_groups":true,"connection_session":true,"terminal_names":true}))).await;
++                                let _=write(&mut socket,&Message::Capabilities(serde_json::json!({"protocol_version":1,"exec":true,"files":files.is_some(),"remove_file":files.is_some(),"status":true,"session_create":true,"terminal_multiplexing":true,"session_groups":true,"connection_session":true,"terminal_names":true,"verified_attach":true,"ensure_shell":true}))).await;
 +                            },
 +                            Ok(Ok(Message::Connect))=>{
 +                                pinned.store(true,std::sync::atomic::Ordering::SeqCst);
@@ -7283,11 +7542,14 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
 +    mut output: broadcast::Receiver<Event>,
 +    registry: Option<lifecycle::Registry>,
 +) -> Result<(), String> {
++    let ensure_shell = matches!(first, Message::EnsureShell);
 +    let creation_group=match &first {
++        Message::EnsureShell => Some("default".into()),
 +        Message::Group(super::groups::Request::TerminalNew{name,..})=>Some(name.clone()),
 +        _=>None,
 +    };
 +    let creation_label=match &first {
++        Message::EnsureShell => Some("main".into()),
 +        Message::Group(super::groups::Request::TerminalNew{terminal_name,..})=>terminal_name.clone(),
 +        _=>None,
 +    };
@@ -7295,8 +7557,12 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
 +        Message::AttachNamedTerminal{terminal,..}=>Some(terminal.clone()),
 +        _=>None,
 +    };
++    let expected = match &first {
++        Message::AttachVerified { group_id, created_at_ms, .. } => Some((group_id.clone(), *created_at_ms)),
++        _ => None,
++    };
 +    let attachment_group=match &first {
-+        Message::AttachTerminal{name,..}|Message::AttachNamedTerminal{name,..}=>Some(name.clone()),
++        Message::AttachVerified{name,..}|Message::AttachTerminal{name,..}|Message::AttachNamedTerminal{name,..}=>Some(name.clone()),
 +        _=>None,
 +    };
 +    match first {
@@ -7385,7 +7651,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
 +            cols: 160,
 +            rows: 40,
 +        }
-+    } else if let Message::AttachTerminal{terminal_id,cols,rows,..}=first {
++    } else if let Message::AttachTerminal{terminal_id,cols,rows,..}|Message::AttachVerified{terminal_id,cols,rows,..}=first {
 +        Message::Open{session:Some(terminal_id),cols,rows}
 +    } else if let Message::AttachNamedTerminal{cols,rows,..}=first {
 +        Message::Open{session:None,cols,rows}
@@ -7403,6 +7669,45 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
 +    // Names are resolved and registered in the same serialized transaction.
 +    // A duplicate label cannot race another OPEN before it becomes visible.
 +    let opening_guard=opening.lock().await;
++    // Resolve and reserve the shortcut under the same lock as terminal creation.
++    // An outdated membership never authorizes a KILL, even if the ID is reused.
++    if ensure_shell {
++        let result = async {
++            let groups = &registry.as_ref().ok_or("Session service unavailable")?.groups;
++            if groups.require("default").is_err() {
++                groups.create("default")?;
++            }
++            let Ok(member) = groups.resolve_terminal("default", "main") else {
++                return Ok(None);
++            };
++            let inventory = t.list_sessions().await?;
++            let mut rows = inventory.iter().filter(|row| row["session_id"] == member.terminal_id);
++            if let Some(row) = rows.next() {
++                if rows.next().is_some() {
++                    return Err("Ambiguous terminal inventory".to_owned());
++                }
++                let stamp = row["created_at_ms"].as_u64().filter(|n| *n > 0)
++                    .ok_or("Terminal creation time unavailable")?;
++                if stamp == member.created_at_ms && row["state"] != "exited" {
++                    return Ok(Some(serde_json::json!({
++                        "group_id":groups.identity("default")?,
++                        "terminal_id":member.terminal_id,
++                        "created_at_ms":stamp
++                    })));
++                }
++            }
++            if active.lock().unwrap().values().any(|item| item.stable == Some(member.terminal_id)) {
++                return Err("Terminal still attached".to_owned());
++            }
++            groups.forget_terminal("default", member.terminal_id)?;
++            Ok(None)
++        }.await;
++        match result {
++            Ok(Some(identity)) => return write(&mut socket, &Message::GroupResult(identity)).await,
++            Err(error) => return write(&mut socket, &Message::Failure(error)).await,
++            Ok(None) => {}
++        }
++    }
 +    let cleanup = lifecycle::Cleanup::default();
 +    let (stop,mut stopped)=tokio::sync::watch::channel(false);
 +    let mut group_identity=None;
@@ -7415,7 +7720,14 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
 +            session=Some(registry.as_ref().ok_or("会话管理服务不可用 / Session service unavailable")?.groups.resolve_terminal(name,selector)?.terminal_id);
 +        }
 +        if let Some(name)=&attachment_group {
-+            registry.as_ref().ok_or("会话管理服务不可用 / Session service unavailable")?.groups.validate_attachment(name,session.ok_or("缺少终端编号 / Missing terminal id")?,&t.list_sessions().await?)?;
++            let groups = &registry.as_ref().ok_or("Session service unavailable")?.groups;
++            let id = session.ok_or("Missing terminal id")?;
++            if let Some((group_id, stamp)) = &expected {
++                if groups.identity(name)? != *group_id || groups.resolve_terminal(name, &id.to_string())?.created_at_ms != *stamp {
++                    return Err("终端身份已变化 / Terminal identity changed".into());
++                }
++            }
++            groups.validate_attachment(name, id, &t.list_sessions().await?)?;
 +        }
 +        if is_creation && registry.is_none() { return Err("Persistent sessions require a scoped broker".into()); }
 +        if session==Some(0) || session.is_some_and(|id| {
@@ -7501,6 +7813,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
 +    };
 +    if is_creation {
 +        let mut terminal_name=None;
++        let created_at_ms = cleanup.creation_time();
 +        let preserved=async {
 +            if let Some(name)=&creation_group {
 +                terminal_name=Some(registry.as_ref().ok_or("会话管理服务不可用 / Session service unavailable")?.groups.add_named(name,group_identity.as_deref().ok_or("缺少会话身份 / Missing session identity")?,
@@ -7509,6 +7822,9 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
 +            cleanup.preserve().await
 +        }.await;
 +        let response=match preserved {
++            Ok(id) if ensure_shell => Message::GroupResult(serde_json::json!({
++                "group_id":group_identity, "terminal_id":id, "created_at_ms":created_at_ms
++            })),
 +            Ok(id)=>if let Some(name)=&creation_group {Message::GroupResult(serde_json::json!({"ok":true,"session":name,"name":terminal_name,"terminal_id":id,"persistent":true}))}else{Message::Created(id)},
 +            Err(error)=> {
 +                let _=tokio::time::timeout(std::time::Duration::from_secs(5),cleanup.finish()).await;
@@ -7533,7 +7849,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
          let _reader=super::Abort(tokio::spawn(async move{loop{
              let message=read(&mut r).await;let failed=message.is_err();
              if tx.send(message).await.is_err() || failed{break}
-@@ -63,6 +672,7 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
+@@ -63,6 +745,7 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
                  Message::Input(b)=>t.write(id,&b).await?,Message::Resize(c,r)=>t.resize(id,c,r).await?,Message::Close=>break,
                  _=>return Err("Invalid local terminal command".into()),
              },
@@ -7541,7 +7857,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
              e=output.recv()=>match e{
                  Ok(Event::Output{session,data})if session==id=>write(&mut w,&Message::Output(data)).await?,
                  Ok(Event::Exit{session,code})if session==id=>{write(&mut w,&Message::Exit(code)).await?;break},
-@@ -71,82 +681,1344 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
+@@ -71,82 +754,1469 @@ async fn serve<S:AsyncRead+AsyncWrite+Unpin+Send+'static>(mut socket:S,t:Arc<Ter
              },
          }}Ok(())
      }.await;
@@ -7699,6 +8015,24 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
 +    client_group_inner(path,session,ssh,None,None).await
 +}
 +
++/// Only a request carrying a verified identity can be retried before READY.
++/// An explicit refusal from the broker always reaches the caller intact.
++async fn attachment_ready(
++    socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
++    request: &Message,
++) -> Result<Message, String> {
++    let response = async {
++        write(socket, request).await?;
++        read(socket).await
++    }.await;
++    match response {
++        Err(error) if matches!(request, Message::AttachVerified { .. }) && error == "Local terminal closed" => {
++            Err("attachment_transport_lost".into())
++        }
++        other => other,
++    }
++}
++
 +async fn client_group_inner(
 +    path: &Path,
 +    session: Option<u32>,
@@ -7706,16 +8040,31 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
 +    group: Option<String>,
 +    selector: Option<String>,
 +) -> Result<Option<serde_json::Value>, String> {
-+    let mut socket = UnixStream::connect(path)
-+        .await
-+        .map_err(|_| "Terminal list is no longer available")?;
++    let expected = std::env::var("UU_EXPECTED_TERMINAL").ok().filter(|_| group.is_some());
 +    let (c, r) = cli::size();
 +    let request=if let Some(name)=group {
-+        if let Some(terminal)=selector {Message::AttachNamedTerminal{name,terminal,cols:c,rows:r}}
++        if let Some(value) = &expected {
++            let expected: serde_json::Value = serde_json::from_str(value).map_err(|_| "Invalid terminal identity")?;
++            let terminal_id = session.ok_or("Missing terminal id")?;
++            if expected["terminal_id"] != terminal_id {
++                return Err("Terminal id mismatch".into());
++            }
++            Message::AttachVerified {
++                name, terminal_id, cols:c, rows:r,
++                group_id: expected["group_id"].as_str().ok_or("Missing group identity")?.to_owned(),
++                created_at_ms: expected["created_at_ms"].as_u64().ok_or("Missing terminal timestamp")?,
++            }
++        } else if let Some(terminal)=selector {Message::AttachNamedTerminal{name,terminal,cols:c,rows:r}}
 +        else{Message::AttachTerminal{name,terminal_id:session.ok_or("缺少终端编号 / Missing terminal id")?,cols:c,rows:r}}
 +    }else{Message::Open{session,cols:c,rows:r}};
-+    write(&mut socket,&request).await?;
-+    let (id, scoped, owned) = match read(&mut socket).await? {
++    let mut socket = UnixStream::connect(path).await.map_err(|error| {
++        if expected.is_some() && matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) {
++            "attachment_transport_lost"
++        } else {
++            "Terminal list is no longer available"
++        }
++    })?;
++    let (id, scoped, owned) = match attachment_ready(&mut socket, &request).await? {
 +        Message::Ready(id) => (id, false, None),
 +        Message::ReadyScoped { session, owned } => (session, true, owned),
 +        Message::Failure(error) => return Err(error),
@@ -7781,6 +8130,13 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
 +    let cleaned = tokio::time::timeout(std::time::Duration::from_secs(8), completion).await;
 +    worker.abort();
 +    let _ = worker.await;
++    // Only an interrupted, established attachment may be resumed. Local
++    // detach, signal handling, remote exit and rejected opens are terminal.
++    if expected.is_some() && result.as_ref().is_err_and(|error| {
++        error == "Terminal session failed" || error == "Local terminal closed"
++    }) {
++        return Err("attachment_transport_lost".into());
++    }
 +    match cleaned {
 +        Ok(Ok(Ok(()))) => result,
 +        Ok(Ok(Err(error))) => Err(error),
@@ -8447,6 +8803,91 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
 +        }).await.unwrap();
 +    }
 +
++    /// Losing a broker after the request has been read must not consume the
++    /// remaining reconnect attempts. Never retry a rejection or a fresh open.
++    #[tokio::test]
++    async fn interrupted_attach_handshake_is_retryable_only_for_verified_identity() {
++        let verified = Message::AttachVerified {
++            name: "dev".into(), group_id: "original".into(),
++            terminal_id: 9, created_at_ms: 900, cols: 80, rows: 24,
++        };
++        for (request, refusal, expected) in [
++            (&verified, false, "attachment_transport_lost"),
++            (&verified, true, "identity changed"),
++            (&Message::Create, false, "Local terminal closed"),
++        ] {
++            let (mut client, mut server) = tokio::io::duplex(1024);
++            let task = tokio::spawn(async move {
++                read(&mut server).await.unwrap();
++                if refusal {
++                    write(&mut server, &Message::Failure("identity changed".into())).await.unwrap();
++                }
++            });
++            let result = attachment_ready(&mut client, request).await;
++            match result {
++                Ok(Message::Failure(message)) if refusal => assert_eq!(message, expected),
++                Err(error) if !refusal => assert_eq!(error, expected),
++                _ => panic!("unexpected handshake result"),
++            }
++            task.await.unwrap();
++        }
++    }
++
++    /// Racing shortcuts must share one terminal. When it disappears, renewal
++    /// removes only the old membership and cannot send a remote kill request.
++    #[tokio::test]
++    async fn concurrent_shell_creation_and_stale_renewal() {
++        let fixture = ScopedFixture::tagged();
++        let open = || async {
++            let (_, task, reply) = fixture.exchange(Message::EnsureShell).await;
++            task.await.unwrap().unwrap();
++            let Message::GroupResult(identity) = reply else { panic!("expected terminal identity") };
++            identity
++        };
++        let (first, second) = tokio::join!(open(), open());
++        assert_eq!(first, second);
++        assert_eq!(first["terminal_id"], 9);
++        assert_eq!(first["created_at_ms"], 900);
++        fixture.remote.lock().unwrap().remove(&9);
++        let replacement = open().await;
++        assert_eq!(replacement["terminal_id"], 10);
++        assert_eq!(replacement["group_id"], first["group_id"]);
++        assert!(!fixture.trace.lock().unwrap().iter().any(|(kind, _)| *kind == super::super::terminal::KILL_REQ));
++    }
++
++    /// A reconnect must fail before ATTACH if the label or number was reused.
++    #[tokio::test]
++    async fn verified_attach_checks_group_and_creation_stamp() {
++        use super::super::groups::Request as Group;
++        let fixture = ScopedFixture::tagged();
++        let groups = &fixture.registry.groups;
++        groups.create("dev").unwrap();
++        let (_, task, _) = fixture.exchange(Message::Group(Group::TerminalNew {
++            name: "dev".into(),
++            terminal_name: Some("main".into()),
++        })).await;
++        task.await.unwrap().unwrap();
++        let member = groups.resolve_terminal("dev", "main").unwrap();
++        let group_id = groups.identity("dev").unwrap();
++        let request = |group_id, created_at_ms| Message::AttachVerified {
++            group_id, created_at_ms, name: "dev".into(),
++            terminal_id: member.terminal_id, cols: 80, rows: 24,
++        };
++        for invalid in [
++            request("other".into(), member.created_at_ms),
++            request(group_id.clone(), member.created_at_ms + 1),
++        ] {
++            let (_, task, reply) = fixture.exchange(invalid).await;
++            assert!(matches!(reply, Message::Failure(_)));
++            task.await.unwrap().unwrap_err();
++        }
++        let (mut socket, task, reply) = fixture.exchange(request(group_id, member.created_at_ms)).await;
++        assert!(matches!(reply, Message::ReadyScoped { .. }));
++        write(&mut socket, &Message::Close).await.unwrap();
++        assert!(matches!(read(&mut socket).await.unwrap(), Message::Closed));
++        task.await.unwrap().unwrap();
++    }
++
 +    /// Concurrent requests for the same label allocate one shell. Resolution
 +    /// and closure by a repeated label in another session stay within scope.
 +    #[tokio::test]
@@ -8945,7 +9386,7 @@ index addf567fdd4aa99a4992025e14d3016222a0be34..45e28b3eabd116f58740610c2d818f9a
      }
  }
 diff --git a/src/viewer/tools/tests.rs b/src/viewer/tools/tests.rs
-index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..4b87ed017ae3705880aa9a31484b9573a36f0e7e 100644
+index 3696fe4..a1c75e1 100644
 --- a/src/viewer/tools/tests.rs
 +++ b/src/viewer/tools/tests.rs
 @@ -3,11 +3,13 @@ use tokio::io::{AsyncReadExt,AsyncWriteExt};
@@ -8964,7 +9405,7 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..4b87ed017ae3705880aa9a31484b9573
      let(io,rx,input,mut out)=pair();let(tx,mut host)=mpsc::unbounded_channel();
      let session=crate::file_trans::FileSession::new(tx,Arc::new(std::sync::atomic::AtomicU64::new(1)));
      let server=tokio::spawn(async move{while let Some((c,b))=out.recv().await{assert_eq!(c,CONTROL);assert!(session.handle(&decode_wire(&b).unwrap()));}});
-@@ -192,3 +194,393 @@ async fn terminal_kill_acknowledgement_and_empty_refresh(){
+@@ -192,3 +194,398 @@ async fn terminal_kill_acknowledgement_and_empty_refresh(){
      });
      t.kill(42).await.unwrap();assert!(t.list_sessions().await.unwrap().is_empty());host.await.unwrap();
  }
@@ -9245,16 +9686,21 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..4b87ed017ae3705880aa9a31484b9573
 +    let (io,rx,_input,mut out)=pair();
 +    let (terminal,_events)=terminal::Terminal::new(io,rx);
 +
-+    for data in [b"pwd\r".as_slice(),b"\x03".as_slice()] {
-+        assert!(cli::forward_terminal_input(&terminal,7,data).await.unwrap());
++    let mut paste = cli::Paste::default();
++    for data in [
++        b"pwd\r".as_slice(),
++        b"\x03".as_slice(),
++        b"\x1b[200~pasted\x1dtext\x1b[201~".as_slice(),
++    ] {
++        assert!(cli::forward_terminal_input(&terminal, 7, data, &mut paste).await.unwrap());
 +        let (channel,bytes)=out.recv().await.unwrap();
 +        let frame=crate::terminal::decode(&bytes).unwrap();
 +        assert_eq!(channel,BINARY);
 +        assert_eq!((frame.kind,frame.session),(terminal::STDIN,7));
 +        assert_eq!(frame.payload,data);
 +    }
-+    for data in [b"\x1d".as_slice(),b"pasted\x1dtext".as_slice(),b"".as_slice()] {
-+        assert!(!cli::forward_terminal_input(&terminal,7,data).await.unwrap());
++    for data in [b"\x1d".as_slice(),b"".as_slice()] {
++        assert!(!cli::forward_terminal_input(&terminal, 7, data, &mut paste).await.unwrap());
 +    }
 +
 +    drop(terminal);
@@ -9359,34 +9805,37 @@ index 3696fe4b8e459517c562060ac9dd4ffad097b3c3..4b87ed017ae3705880aa9a31484b9573
 +    server.await.unwrap();
 +}
 diff --git a/src/viewer_main.rs b/src/viewer_main.rs
-index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..9d8352e6e2de437701ba4c9f85169fafc630349a 100644
+index e929cf4..047623c 100644
 --- a/src/viewer_main.rs
 +++ b/src/viewer_main.rs
-@@ -2,6 +2,8 @@
- #![allow(dead_code)]
- #[path = "auth.rs"] mod auth;
+@@ -4,6 +4,8 @@
  #[path = "config.rs"] mod config;
+ mod env_conf;
+ #[cfg(uu_gtk)] mod host_show;
 +#[cfg(feature="headless-tools")] #[path="login.rs"] mod login;
 +#[cfg(feature="headless-tools")] #[path="login_ui.rs"] mod login_ui;
  #[path = "i18n.rs"] mod i18n;
  #[path = "protocol.rs"] mod protocol;
  mod ws_transport;
-@@ -15,7 +17,7 @@ use viewer::clipboard;
+@@ -17,8 +19,7 @@ use viewer::clipboard;
  #[cfg(test)] #[path="initialization.rs"] mod initialization;
  use viewer::{api::Api,rtc::ReadyPolicy,session::{Options,Session},wire::Shape};
  use std::time::Duration;
+-
 -const HELP:&str="Experimental native viewer.\n  uuremote-viewer ui   (GTK window: sign-in, devices, sessions) Desktop UI requires viewer-sdl (decodes with the ffmpeg CLI, or FFmpeg 6.x libraries with viewer-ffmpeg).\n  uuremote-viewer power DEVICE reboot|shutdown\n  uuremote-viewer type DEVICE [options]   (secret from UU_INPUT_ENV or stdin; reuses running viewer)\n    options: --delay-ms MS --omit-last N --snapshot PATH --dry-run --new-session\n  uuremote-viewer unbind DEVICE [--shared]   (从账号删除设备 / remove a device from the account)\n  uuremote-viewer terminal DEVICE [SESSION]\n  uuremote-viewer files DEVICE ls PATH | get REMOTE LOCAL | put LOCAL REMOTE\n  uuremote-viewer portmap DEVICE LOCAL_PORT HOST PORT\n  uuremote-viewer files-ui|portmap-ui|terminal-ui DEVICE NAME   (GTK tool windows)\n  uuremote-viewer login [--no-gui]\n  uuremote-viewer devices METHOD ARRAY_POINTER ID_POINTER NAME_POINTER\n  uuremote-viewer assist CONNECT_ID   (验证码从 stdin 读取一行)\n  uuremote-viewer connect DEVICE true|false SHAPE_JSON echo|manual raw|legacy [--view-only]\nVideo: UU_VIEWER_CODEC=h264 forces H.264; UU_VIEWER_CHROMA=444 requests true color (default 4:2:0).\nAudio: UU_VIEWER_AUDIO=0 disables playback. UU_VIEWER_VIEW_ONLY=1 disables desktop input.\nDevice-list method/JSON pointers and compatibility shape require verified operator configuration.\nQR login reuses the sibling uuremote-server login command. Never run login in a captured log.\nEcho readiness is transport observation only; desktop sessions send one sendVideoTrack RPC (like the official iPhone viewer).";
 +const HELP:&str="Experimental native viewer.\n  uuremote-viewer ui   (GTK window: sign-in, devices, sessions) Desktop UI requires viewer-sdl (decodes with the ffmpeg CLI, or FFmpeg 6.x libraries with viewer-ffmpeg).\n  uuremote-viewer power DEVICE reboot|shutdown\n  uuremote-viewer type DEVICE [options]   (secret from UU_INPUT_ENV or stdin; reuses running viewer)\n    options: --delay-ms MS --omit-last N --snapshot PATH --dry-run --new-session\n  uuremote-viewer unbind DEVICE [--shared]   (从账号删除设备 / remove a device from the account)\n  uuremote-viewer terminal DEVICE [SESSION]\n  uuremote-viewer terminal-list DEVICE\n  uuremote-viewer terminal-kill DEVICE SESSION...\n  uuremote-viewer files DEVICE ls PATH | get REMOTE LOCAL | put LOCAL REMOTE\n  uuremote-viewer portmap DEVICE LOCAL_PORT HOST PORT\n  uuremote-viewer files-ui|portmap-ui|terminal-ui DEVICE NAME   (GTK tool windows)\n  uuremote-viewer login [--no-gui]\n  uuremote-viewer devices METHOD ARRAY_POINTER ID_POINTER NAME_POINTER\n  uuremote-viewer assist CONNECT_ID   (验证码从 stdin 读取一行)\n  uuremote-viewer connect DEVICE true|false SHAPE_JSON echo|manual raw|legacy [--view-only]\nVideo: UU_VIEWER_CODEC=h264 forces H.264; UU_VIEWER_CHROMA=444 requests true color (default 4:2:0).\nAudio: UU_VIEWER_AUDIO=0 disables playback. UU_VIEWER_VIEW_ONLY=1 disables desktop input.\nDevice-list method/JSON pointers and compatibility shape require verified operator configuration.\nQR login reuses the sibling uuremote-server login command. Never run login in a captured log.\nEcho readiness is transport observation only; desktop sessions send one sendVideoTrack RPC (like the official iPhone viewer).";
  const DEFAULT_SHAPE:&str=r#"{"capture_type":1,"platform":3,"client_version":"4.42.0","width":1920,"height":1080,"fps":60,"chroma":1,
   "decoders":[{"fps":60,"codec":1,"width":3840,"height":2160,"chroma":1}],"display_modes":[[1920,1080,60]],
   "displays":[{"id":1,"fps":60,"type":0,"hdr":0}],
-@@ -26,19 +28,104 @@ async fn main() {
+@@ -28,23 +29,110 @@ fn main() {
      // Do not inherit broad RUST_LOG filters that could expose third-party wire diagnostics.
      let args:Vec<String>=std::env::args().skip(1).collect();
      // The terminal tool owns the TTY: diagnostics would interleave with the remote shell's screen.
 -    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"terminal"|"terminal-local")){log::LevelFilter::Off}else{log::LevelFilter::Info};
 -    env_logger::Builder::new().filter_level(log::LevelFilter::Off).filter_module("uuremote_viewer",level).init();
--    match run(&args).await {Ok(())=>{},Err(error)=>{eprintln!("{error}");std::process::exit(2)}}
+-    // Apply the shared file before starting any worker threads or reading preferences.
+-    for problem in env_conf::load(false) { log::warn!("env.conf: {problem}"); }
+-    viewer::proxy::restore();
 +    let level=if args.first().is_some_and(|m|matches!(m.as_str(),"files-local"|"terminal-exec-local"|"terminal"|"terminal-local"|"terminal-group-local"|"terminal-ssh-local"|"terminal-route-local"|"device-list-json"|"terminal-list"|"terminal-kill"|"terminal-server")){log::LevelFilter::Off}else{log::LevelFilter::Info};
 +    let mut logger=env_logger::Builder::new();
 +    logger.filter_level(log::LevelFilter::Off).filter_module("uuremote_viewer",level);
@@ -9406,7 +9855,14 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..9d8352e6e2de437701ba4c9f85169faf
 +            std::process::exit(2)
 +        }
 +    }
-+    match run(&args).await {Ok(())=>{},Err(error)=>{use std::io::Write;let _=writeln!(std::io::stderr(),"{error}");std::process::exit(2)}}
+     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("Cannot start viewer runtime");
+-    match runtime.block_on(run(&args)) {Ok(())=>{},Err(error)=>{eprintln!("{error}");std::process::exit(2)}}
++    match runtime.block_on(run(&args)) {Ok(())=>{},Err(error)=>{
++        if error == "attachment_transport_lost" { std::process::exit(75); }
++        use std::io::Write;
++        let _=writeln!(std::io::stderr(),"{error}");
++        std::process::exit(2)
++    }}
 +}
 +
 +/// Keep existing terminal commands compatible while routing all normal use
@@ -9490,7 +9946,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..9d8352e6e2de437701ba4c9f85169faf
          Some("devices-shape") if args.len()==2=> {
              let method=match args[1].as_str(){"GET"=>reqwest::Method::GET,"POST"=>reqwest::Method::POST,_=>return Err("Device list method must be GET or POST".into())};
              println!("{}",api()?.devices_shape(method).await.map_err(|e|e.to_string())?);
-@@ -63,11 +150,21 @@ async fn run(args:&[String])->Result<(),String> {
+@@ -69,11 +157,21 @@ async fn run(args:&[String])->Result<(),String> {
          }
          Some("power")=>power_command(args).await,
          Some("type")=>type_command(args).await,
@@ -9513,7 +9969,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..9d8352e6e2de437701ba4c9f85169faf
          Some("assist") if args.len()==2=> {
              let code=viewer::assist::read_code(std::io::stdin().lock())?;
              desktop_command(&["connect".into(),args[1].clone(),"false".into(),"-".into(),"echo".into(),"legacy".into()],Some(code)).await.map_err(|e|crate::tr!("协助连接失败：{e}","Assistance connection failed: {e}"))
-@@ -218,7 +315,7 @@ mod cli_tests {
+@@ -245,7 +343,7 @@ mod cli_tests {
      use super::*;
      #[tokio::test]
      async fn invalid_commands_never_fall_through_to_login_or_host_service() {
@@ -9522,7 +9978,7 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..9d8352e6e2de437701ba4c9f85169faf
              assert!(run(&args.into_iter().map(str::to_owned).collect::<Vec<_>>()).await.is_err());
          }
      }
-@@ -256,9 +353,33 @@ mod cli_tests {
+@@ -283,9 +381,33 @@ mod cli_tests {
      }
  }
  
@@ -9557,10 +10013,10 @@ index 06c3c35dca506161c6f18baf6dd773ba9d5621f6..9d8352e6e2de437701ba4c9f85169faf
      #[cfg(not(uu_gtk))] if args[0].ends_with("-ui"){return Err("Tool windows require the GTK build".into())}
      let ports=if args[0]=="portmap"{Some((args[2].parse::<u16>().map_err(|_|"Invalid local port")?,args[4].parse::<u16>().map_err(|_|"Invalid target port")?))}else{None};
      if ports.is_some_and(|(_,port)|port==0) || (args[0]=="portmap" && args[3].trim().is_empty()){return Err("Invalid forwarding target".into())}
-@@ -266,27 +387,98 @@ async fn tool_command(args:&[String])->Result<(),String>{
+@@ -293,27 +415,98 @@ async fn tool_command(args:&[String])->Result<(),String>{
      shape.capture_type=capture;shape.feature_flag.clear();
      if capture!=5{shape.decoders.clear();shape.display_modes.clear();shape.displays.clear();shape.codecs.clear();}
-     let creds=credentials()?;let api=Api::new(auth::UUAuthClient::new(creds.clone()),auth::BASE_URL);
+     let creds=credentials()?;let api=Api::new(auth::UUAuthClient::new(creds.clone()),creds.api_base());
 +    let registry=if args[0]=="terminal-server" {
 +        let directory=std::env::var_os("UU_HEADLESS_STATE_DIR").map(std::path::PathBuf::from)
 +            .filter(|path|path.is_absolute()).ok_or("Start the shared connection with uu connect")?;

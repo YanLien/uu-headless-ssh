@@ -65,7 +65,7 @@ impl Config {
     }
 
     fn parse(value: Value) -> Result<Self, String> {
-        let config = if value.get("targets").is_some() || value.get("version").is_some() {
+        let mut config = if value.get("targets").is_some() || value.get("version").is_some() {
             if value["targets"].as_object().is_some_and(|targets| {
                 targets
                     .values()
@@ -85,6 +85,7 @@ impl Config {
             let device = value["uu_device_id"]
                 .as_str()
                 .ok_or("缺少 targets 配置 / Missing target configuration")?;
+            // Keep the historical alias for scripts using the old flat format.
             Self {
                 version: 2,
                 default: Some("windows".into()),
@@ -97,6 +98,9 @@ impl Config {
             }
         };
         config.validate()?;
+        if config.default.is_none() && config.targets.len() == 1 {
+            config.default = config.targets.keys().next().cloned();
+        }
         Ok(config)
     }
 
@@ -129,9 +133,15 @@ impl Config {
     }
 
     pub fn resolve(&self, name: Option<&str>) -> Result<Connection, String> {
-        let name = name
-            .or(self.default.as_deref())
-            .ok_or("请指定目标：uu connect NAME / Specify a target: uu connect NAME")?;
+        let Some(name) = name.or(self.default.as_deref()) else {
+            if self.targets.is_empty() {
+                return Err("用 uu devices 查看设备 ID，再指定目标 / Run uu devices and specify a device ID".into());
+            }
+            let choices = self.targets.keys().cloned().collect::<Vec<_>>().join(", ");
+            return Err(format!(
+                "请指定目标或配置 default / Specify a target or configure default ({choices})"
+            ));
+        };
         if let Some(target) = self.targets.get(name) {
             return Ok(Connection {
                 name: name.into(),
@@ -145,6 +155,47 @@ impl Config {
             });
         }
         Err("未找到目标；用 uu devices 查询该设备自己的 UU ID，或用 uu targets 查看别名 / Unknown target; find its own UU ID with uu devices or inspect aliases with uu targets".into())
+    }
+
+    /// Only an explicitly held connection can override the configured default.
+    /// A transient exec or file transfer must never redirect another command.
+    pub fn current(&self, snapshot: &Value) -> Result<Option<Connection>, String> {
+        let rows = snapshot["connections"]
+            .as_array()
+            .ok_or("Invalid connection inventory")?;
+        let mut pinned = rows
+            .iter()
+            .filter(|row| row["state"] == "connected" && row["explicit_connection"] == true);
+        let Some(row) = pinned.next() else {
+            if rows.iter().any(|row| {
+                matches!(
+                    row["state"].as_str(),
+                    Some(
+                        "inspection_failed" | "running_status_unavailable" | "starting_or_closing"
+                    )
+                )
+            }) {
+                return Err("当前连接状态不明确，请指定目标 / Cannot confirm current connection; specify a target".into());
+            }
+            return Ok(None);
+        };
+        if pinned.next().is_some() {
+            return Err(
+                "多个活动连接，请指定目标 / Specify a device for multiple connections".into(),
+            );
+        }
+        let id = row["device_id"]
+            .as_str()
+            .filter(|id| valid_device(id))
+            .ok_or("无法确认当前设备 / Cannot identify current device")?;
+        let alias = self
+            .targets
+            .iter()
+            .find(|(_, target)| target.device_id == id);
+        Ok(Some(Connection {
+            name: alias.map_or(id, |(name, _)| name).to_owned(),
+            device: id.to_owned(),
+        }))
     }
 
     pub fn descriptions(&self) -> Result<Vec<Value>, String> {
@@ -170,6 +221,35 @@ mod tests {
         json!({"version":2,"default":"pc","targets":{
             "pc":{"device_id":"aaaaaaaaaaaaaaaa"},
             "linux":{"device_id":"bbbbbbbbbbbbbbbb"}}})
+    }
+
+    /// Only pinned connections override defaults. Never guess between devices.
+    #[test]
+    fn active_device_excludes_implicit_and_ambiguous_connections() {
+        let config = Config::parse(fixture()).unwrap();
+        let active =
+            json!({"device_id":"bbbbbbbbbbbbbbbb","state":"connected","explicit_connection":true});
+        let implicit =
+            json!({"device_id":"aaaaaaaaaaaaaaaa","state":"connected","explicit_connection":false});
+        assert!(config
+            .current(&json!({"connections":[implicit]}))
+            .unwrap()
+            .is_none());
+        let route = config
+            .current(&json!({"connections":[implicit,active]}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(route.name, "linux");
+        let failed = json!({"state":"inspection_failed"});
+        assert!(config.current(&json!({"connections":[failed]})).is_err());
+        let route = config
+            .current(&json!({"connections":[failed,active]}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(route.device, "bbbbbbbbbbbbbbbb");
+        assert!(config
+            .current(&json!({"connections":[active,active]}))
+            .is_err());
     }
 
     /// Every alias resolves to its own device; a raw ID needs no alias config.

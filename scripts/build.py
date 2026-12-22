@@ -108,21 +108,39 @@ def install_entry():
     print("Installed:", entry)
 
 
+def prepare_checkout(cache, repository, commit):
+    """Stage a pin change without resetting an older patched checkout."""
+    source = cache / "upstream"
+    if source.exists():
+        if source.is_symlink() or not (source / ".git").is_dir():
+            raise RuntimeError("Unexpected build cache; existing files were preserved")
+        current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+        if current == commit:
+            return source
+
+    with tempfile.TemporaryDirectory(prefix="fetch-", dir=cache) as tmp:
+        fresh = Path(tmp) / "source"
+        fresh.mkdir()
+        run("git", "init", "-q", cwd=fresh)
+        run("git", "remote", "add", "origin", repository, cwd=fresh)
+        run("git", "fetch", "--depth=1", "origin", commit, cwd=fresh)
+        run("git", "checkout", "--detach", "FETCH_HEAD", cwd=fresh)
+        actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=fresh, text=True).strip()
+        if actual != commit:
+            raise RuntimeError("Fetched checkout differs from the pinned upstream commit")
+        if source.exists():
+            backup = Path(tempfile.mkdtemp(prefix="previous-", dir=cache)) / "upstream"
+            source.rename(backup)
+            print("Previous upstream checkout preserved at", backup)
+        fresh.rename(source)
+    return source
+
+
 def build(release, target=None):
     repository, commit = (ROOT / "UPSTREAM.txt").read_text().splitlines()[:2]
     if repository != "https://github.com/VallierDev/uu-remote-linux" or not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise RuntimeError("Unexpected upstream source configuration")
-    source = ROOT / ".build/upstream"
-    source.mkdir(parents=True, exist_ok=True)
-    if not (source / ".git").exists():
-        run("git", "init", cwd=source)
-        run("git", "remote", "add", "origin", repository, cwd=source)
-        run("git", "fetch", "--depth=1", "origin", commit, cwd=source)
-        run("git", "checkout", "--detach", "FETCH_HEAD", cwd=source)
-    current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
-    if current != commit:
-        raise RuntimeError("Existing build checkout differs from the pinned upstream commit")
-
+    source = prepare_checkout(ROOT / ".build", repository, commit)
     record = ROOT / ".build/applied-headless.patch"
     apply_compatibility(source, ROOT / "macos-headless.patch", record, known_patches(record))
 

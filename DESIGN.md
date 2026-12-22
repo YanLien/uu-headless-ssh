@@ -32,15 +32,18 @@ session 分组在当前控制端持久保存，按目标、账号和控制端身
 
 ```text
 uu connect [TARGET] [--json]
+uu shell [TARGET]
 uu disconnect [TARGET]
 uu connections [--json]
-uu session new TARGET NAME [--json]
+uu session new [TARGET] NAME [--json]
 uu session list [TARGET] [--json]
 uu sessions [TARGET] [--json]
-uu session close TARGET NAME [--json]
+uu session close [TARGET] NAME [--json]
+uu terminal new SESSION [--name NAME] [--json]
 uu terminal new TARGET SESSION [NAME] [--json]
-uu terminal list TARGET SESSION [--json]
-uu terminal attach TARGET SESSION NAME_OR_ID
+uu terminal list [TARGET] SESSION [--json]
+uu terminal attach [TARGET] SESSION NAME_OR_ID
+uu terminal close SESSION NAME_OR_ID [--json]
 uu terminal close TARGET SESSION NAME_OR_ID... [--json]
 uu exec [TARGET] [OPTIONS] -- PROGRAM [ARGS...]
 uu ls TARGET REMOTE [--json]
@@ -85,7 +88,11 @@ session 名称可复用，但 UUID 不复用。远端 OPEN 期间组被关闭并
 
 诊断中的历史字段 `wire_session_id` 仍表示内部传输编号，`terminal_sessions` 仍是旧 IPC 活跃终端字段；新增 `sessions` 表示命名分组，`explicit_connection` 表示显式保持连接。详细验证见[会话与终端说明](docs/terminal-multiplexing.md)。
 
-无参数显示帮助；省略目标使用默认配置。显式设备 ID、`--config PATH` 与 `UU_HEADLESS_CONFIG` 的选择行为不变。
+无参数显示帮助。交互式 `uu connect` 在本机终端合并账号设备和本地别名，支持方向键、数字、搜索和刷新。非交互式连接以及 `--json` 使用指定设备或配置默认值。其余省略目标的操作从本机后台快照选取唯一显式保持的连接，再回退到配置默认值或唯一目标。切换设备前先断开旧连接。
+
+`uu shell` 通过 `EnsureShell` 在后台串行检查和创建 `default/main`。若旧终端已退出或编号已复用，后台只移除旧成员登记，再创建新的终端。检查到重复编号或缺失创建时间时返回错误。临时终端在初次确认归属时取得了创建时间的，保留和清理前也要复核该时间。
+
+接入客户端用 `verified_attach` 能力协商，后台在同一把打开锁内核对分组 UUID、终端 ID、创建时间和实时设备清单。传输中断通过子进程专用退出码 75 通知启动器，最多进行三次退避重试。重连复用同一设备和终端身份，显式连接恢复保持状态。退出、分离和接入被拒绝时停止。旧后台仍支持原有的手动接入。
 
 ## 直接目标
 
@@ -96,15 +103,15 @@ session 名称可复用，但 UUID 不复用。远端 OPEN 期间组被关闭并
   "version": 2,
   "default": "office",
   "targets": {
-    "office": { "device_id": "WINDOWS_UU_DEVICE_ID" },
-    "linux": { "device_id": "LINUX_UU_DEVICE_ID" }
+    "office": { "device_id": "OFFICE_DEVICE_ID" },
+    "lab": { "device_id": "LAB_DEVICE_ID" }
   }
 }
 ```
 
 示例 ID 必须替换成已上线设备自己的真实 UU ID。所有目标使用 UU 的终端协议，Shell 类型由被控端决定；目标类型不会改变连接层数。配置中的 `via` / `ssh` 被拒绝，公共入口没有自动 SSH 跳转。
 
-旧平面配置只保留 `uu_device_id` 对应的一个直接 Windows 目标；历史 SSH 字段不生成别名。配置读取不改写用户文件。Python `connect.py` 直接转发 `connect` 或 `check`，原来的 `uu ssh` 入口明确报错并引导使用 `uu connect TARGET`。
+旧平面配置只保留 `uu_device_id` 对应的一个直接目标，沿用历史别名 `windows`；历史 SSH 字段不生成别名。配置读取不改写用户文件。Python `connect.py` 直接转发 `connect` 或 `check`，原来的 `uu ssh` 入口明确报错并引导使用 `uu connect TARGET`。
 
 控制端登录与目标被控服务是两件事。Linux 上运行 `uu login` 只准备本机控制端身份；从其他设备连接该 Linux 仍需要它运行 UU 终端被控服务、上线并提供自己的 UU ID。
 

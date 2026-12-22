@@ -5,6 +5,7 @@ mod cli;
 mod config;
 mod platform;
 mod process;
+mod shell;
 
 use cli::{Action, CleanupMode, ExecInput, FileKind, Options, SessionOperation, TerminalOperation};
 use config::{Config, Connection};
@@ -22,6 +23,16 @@ fn connection(config: &Config, options: &Options) -> Result<Connection, String> 
     if let Some(device) = &options.legacy_device {
         Config::default().resolve(Some(device))
     } else {
+        if options.target.is_none()
+            && !matches!(
+                options.action,
+                Action::Connect | Action::Cleanup(CleanupMode::Forget(_))
+            )
+        {
+            if let Some(route) = config.current(&broker::connections()?)? {
+                return Ok(route);
+            }
+        }
         config.resolve(options.target.as_deref())
     }
 }
@@ -148,7 +159,37 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
     if options.action == Action::Targets {
         return targets(&config, options.json);
     }
-    let route = connection(&config, &options)?;
+    let interactive_connect = options.action == Action::Connect
+        && options.target.is_none()
+        && options.legacy_device.is_none()
+        && !options.json
+        && unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
+    let interactive_shell = options.action == Action::Shell;
+    if interactive_shell && unsafe { libc::isatty(0) != 1 || libc::isatty(1) != 1 } {
+        return Err("uu shell 需要交互终端 / uu shell requires a TTY".into());
+    }
+    let route = if interactive_connect {
+        let Some(selected) = catalog::choose_device(root, &config)? else {
+            return Ok(());
+        };
+        selected
+    } else if interactive_shell
+        && options.target.is_none()
+        && options.legacy_device.is_none()
+        && config.default.is_none()
+    {
+        match config.current(&broker::connections()?)? {
+            Some(route) => route,
+            None => {
+                let Some(route) = catalog::choose_device(root, &config)? else {
+                    return Ok(());
+                };
+                route
+            }
+        }
+    } else {
+        connection(&config, &options)?
+    };
     if matches!(&options.action,Action::Exec(exec) if exec.input==ExecInput::Stdin)
         && unsafe { libc::isatty(0) } == 1
     {
@@ -249,7 +290,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
     let socket = broker::ensure(root, &route.device)?;
     match &options.action {
         Action::Connect => broker::require_feature(&socket, "connection_session")?,
-        Action::Sessions | Action::Session(_) | Action::Terminal(_) => {
+        Action::Shell | Action::Sessions | Action::Session(_) | Action::Terminal(_) => {
             broker::require_feature(&socket, "session_groups")?
         }
         Action::New => broker::require_feature(&socket, "session_create")?,
@@ -335,6 +376,9 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
             );
             return Ok(());
         }
+        Action::Shell => {
+            return shell::open(root, &route, &socket, None);
+        }
         Action::Session(operation) => {
             let request = match operation {
                 SessionOperation::New(name) => json!({"operation":"session_new","name":name}),
@@ -353,6 +397,11 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
         }
         Action::Terminal(operation) => match operation {
             TerminalOperation::Attach { session, terminal } => {
+                if unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 }
+                    && broker::require_feature(&socket, "verified_attach").is_ok()
+                {
+                    return shell::open(root, &route, &socket, Some((&session, &terminal)));
+                }
                 command
                     .arg("terminal-group-local")
                     .arg(&socket)

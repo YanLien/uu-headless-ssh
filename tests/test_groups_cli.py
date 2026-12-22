@@ -4,8 +4,10 @@ Only the broker is substituted. No remote shell or login is accessed; the
 fixture checks nested selectors, feature guards, replies and literal names.
 """
 import json
+from pathlib import Path
 import socket
 import subprocess
+import tempfile
 import unittest
 
 from test_exec_cli import FRONTEND, Remote
@@ -100,6 +102,31 @@ class GroupCliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(value['connected'])
             self.assertEqual(remote.operations, ['Ping', 'Features', 'Connect'])
+
+    def test_connect_resolves_devices_without_platform_names(self):
+        """Select the sole alias, require a choice for two, and respect explicit overrides."""
+        with GroupRemote() as remote, tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'targets.json'
+            options = ['--config', str(path), '--json']
+            config = {'version': 2, 'targets': {'office': {'device_id': remote.device}}}
+            path.write_text(json.dumps(config))
+            result, value = self.invoke(remote, 'connect', *options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(value['target'], 'office')
+            self.assertEqual(json.loads(path.read_text()), config)
+
+            config['targets']['lab'] = {'device_id': 'b' * 16}
+            path.write_text(json.dumps(config))
+            result, value = self.invoke(remote, 'connect', *options)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('lab, office', value['error'])
+            self.assertEqual(remote.operations.count('Connect'), 1)
+
+            config['default'] = 'lab'
+            path.write_text(json.dumps(config))
+            result, value = self.invoke(remote, 'connect', 'office', *options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(value['device_id'], remote.device)
 
     def test_multiple_sessions_each_have_multiple_terminal_selectors(self):
         """Nested commands keep the device, session name and terminal id separate."""

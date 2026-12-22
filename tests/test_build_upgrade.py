@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from scripts.build import apply_compatibility
+from scripts.build import apply_compatibility, prepare_checkout
 from test_native_terminal import LOCAL_TMP
 
 
@@ -45,6 +45,24 @@ class PatchUpgradeTests(unittest.TestCase):
         lines = self.file.read_text().splitlines(keepends=True)
         lines[-1] = "user tail\n"
         self.file.write_text("".join(lines))
+
+    def test_pin_upgrade_preserves_previous_checkout_and_reuses_new_one(self):
+        cache = self.root / "cache"
+        cache.mkdir()
+        pins = []
+        for version in ("first", "second"):
+            self.file.write_text(version)
+            self.git("add", "sample.txt")
+            self.git("-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                     "commit", "-qm", version)
+            pins.append(self.git("rev-parse", "HEAD").decode().strip())
+        source = prepare_checkout(cache, str(self.source), pins[0])
+        (source / "sample.txt").write_text("local change")
+        prepare_checkout(cache, str(self.source), pins[1])
+        old, = cache.glob("previous-*/upstream/sample.txt")
+        self.assertEqual(old.read_text(), "local change")
+        self.assertEqual((source / "sample.txt").read_text(), "second")
+        self.assertEqual(prepare_checkout(cache, "unused", pins[1]), source)
 
     def test_known_patch_upgrade_preserves_unrelated_local_edits(self):
         self.prepare_old()

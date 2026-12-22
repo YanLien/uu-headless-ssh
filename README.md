@@ -4,16 +4,40 @@
 
 **控制端已实现 macOS 和 Linux，Windows 控制端尚未适配。** 两种控制端沿用同一套命令，选择提供 UU 终端能力的被控设备；Linux 直接目标使用其自己的 UU 设备 ID。
 
+通用连接命令是 `uu connect [TARGET]`。`TARGET` 可以是 `uu devices` 列出的设备 ID，或 `uu targets` 列出的本地别名。
+
 ```sh
-uu devices                              # 获取设备 ID
-uu connect windows                      # 建立连接，不创建 PowerShell
-uu session new windows dev              # 新建一个 session
-uu terminal new windows dev api         # 创建名为 api 的终端
-uu terminal new windows dev logs        # 创建另一个终端
-uu terminal attach windows dev api      # 按名称准确接入
+uu devices                   # 查看账号中的设备 ID
+uu connect DEVICE_ID         # 将 DEVICE_ID 换成实际 ID
 ```
 
-示例中的 `windows` 是目标别名，也可替换为 UU 设备 ID。
+在交互终端运行 `uu connect`，使用 ↑↓ 或数字选择设备，按回车确认。按 `/` 搜索名称、[本地别名](#保存目标别名)或设备 ID，按 Ctrl+U 清除搜索。按 R 刷新，按 Q 取消。列表用 `*` 标注默认项。查询失败时仍可选择本地目标。
+
+```sh
+uu connect                   # 选择并保持连接
+uu shell                     # 创建或接回 default/main
+```
+
+接入后按 Ctrl+] 分离，再运行 `uu shell` 接回。输入 `exit` 结束远端 Shell。要接入其他已创建的终端，可运行 `uu terminal attach dev main`。
+
+同一设备上的 `uu shell` 共用 `default/main`。已有窗口接入时，先在该窗口按 Ctrl+]，再从另一个窗口接回。需要并行工作时，用 `uu terminal new default --name logs` 另建终端。升级后如果提示后台缺少功能，先分离各窗口，再执行 `uu disconnect` 和 `uu connect`。
+
+`uu connect office` 直接连接指定目标。脚本和 `--json` 调用跳过选择界面。其他支持省略目标的命令优先使用当前显式保持的连接，其次使用配置的 `default` 或唯一目标。显式别名和 ID 优先级最高。临时任务不会切换当前设备。
+
+## 退出与清理
+
+按需要选择一项操作。分离后可从本机命令行执行下列命令。
+
+| 目的 | 操作 |
+| --- | --- |
+| 查看当前设备及保留终端 | `uu status`、`uu sessions`、`uu terminal list default` |
+| 只断开空闲连接，保留远端任务 | `uu disconnect` |
+| 结束 default 组里的 main | `uu terminal close default main` |
+| 结束整个组中的所有终端并删除分组 | `uu session close default` |
+| 检查意外中断留下的本地记录 | `uu cleanup --list` |
+| 连接设备，核对归属并清理可确认的临时终端 | `uu cleanup` |
+
+已断开连接且有多台设备时请明确指定目标，例如 `uu cleanup office --list`。保留终端由 `terminal close` 或 `session close` 管理。
 
 统一层次：**目标 → UU 连接 → 多个 session → 每个 session 下多个终端**。session 是有名称的管理分组；终端才是实际运行 PowerShell / Shell 的环境。传输通道由后台管理。详细定义见[设计文档](DESIGN.md#统一术语)。
 
@@ -55,9 +79,9 @@ uu connect DEVICE_ID
 Codex、脚本和 CI 可以使用 `exec`，本机不需要分配 PTY，也不操作屏幕：
 
 ```sh
-uu exec windows --command 'Get-Date' --json
-uu exec windows --timeout 30 -- cmd /d /c ver
-printf 'uname -s; exit 7\n' | uu exec linux --stdin --json
+uu exec office --command 'Get-Date' --json
+uu exec office --timeout 30 -- cmd /d /c ver
+printf 'uname -s; exit 7\n' | uu exec lab --stdin --json
 ```
 
 `-- PROGRAM ARGS...` 保留各参数，`--command SCRIPT` 使用目标 Shell，`--stdin` 从管道读取脚本（默认输入方式）。交互终端中请显式传 `--command`。可用 `--cwd PATH` 设置工作目录；Shell 默认从远端识别，必要时指定 `--shell sh|powershell|pwsh|cmd`。
@@ -67,14 +91,14 @@ printf 'uname -s; exit 7\n' | uu exec linux --stdin --json
 在 Windows 上调用 SSH 等原生程序时，用 `--` 直接传入程序和参数。最后一个参数是服务器 Shell 执行的完整命令。这样能保留命令中的双引号和空格。`--command` 和 `--stdin` 使用所选 Shell 自己的语法与原生参数传递规则。
 
 ```sh
-uu exec windows --json -- ssh.exe -T -o BatchMode=yes my-server 'printf "%s\n" "two  spaces"'
+uu exec office --json -- ssh.exe -T -o BatchMode=yes my-server 'printf "%s\n" "two  spaces"'
 ```
 
 Windows 执行结果标为 `output_kind: "separate_pipes"`。普通模式将子进程的 stdout 和 stderr 原样写入对应的本地流。JSON 提供 `stdout`、`stderr` 两个 UTF-8 文本字段，二进制数据或其他编码请读取 `stdout_base64`、`stderr_base64`。兼容字段 `output` 和 `terminal_output_base64` 按控制端收到的数据块顺序合并，`output` 将 CRLF 转为 LF。两个流之间的先后顺序取决于管道读取时机。
 
 POSIX Shell 的结果标为 `output_kind: "merged_terminal"`，`output` 提供去掉终端转义的合并文本，`terminal_output_base64` 保留合并流原始字节。
 
-JSON 同时返回 `exit_code`、`timed_out`、`cancelled`、`output_truncated`、`cleanup_confirmed` 和本次 `session_id`。输出上限按两个流的合计字节数计算，默认为 1 MiB，可用 `--output-limit` 设置 1 KiB–16 MiB。超限时取消并清理。连续执行多条命令时可先用 `uu connect windows` 保持连接，完成后运行 `uu disconnect windows`。
+JSON 同时返回 `exit_code`、`timed_out`、`cancelled`、`output_truncated`、`cleanup_confirmed` 和本次 `session_id`。输出上限按两个流的合计字节数计算，默认为 1 MiB，可用 `--output-limit` 设置 1 KiB–16 MiB。超限时取消并清理。连续执行多条命令时可先用 `uu connect office` 保持连接，完成后运行 `uu disconnect office`。
 
 管道脚本最多 64 KiB（UTF-8），参数内脚本 / argv 总计最多 16 KiB，较大脚本请用 `--stdin`。脚本和中间编码仅在内存与终端协议中传递，不另存脚本文件。每次执行创建自己的临时会话，完成、超时或取消均等待远端清理；已有附件会话受到原来的保护。
 
@@ -83,11 +107,11 @@ JSON 同时返回 `exit_code`、`timed_out`、`cancelled`、`output_truncated`�
 目录查询和单文件传输复用同一个 UU 后台，不创建终端，也不额外加入信令房间：
 
 ```sh
-uu ls windows 'C:\Windows\Temp' --json
-uu put windows ./archive.tar 'C:\Users\Public\Downloads\archive.tar'
-uu get windows 'C:\Users\Public\Downloads\archive.tar' ./download.tar
-uu rm windows 'C:\Users\Public\Downloads\archive.tar'
-uu put linux ./archive.tar /home/user/archive.tar
+uu ls office 'C:\Windows\Temp' --json
+uu put office ./archive.tar 'C:\Users\Public\Downloads\archive.tar'
+uu get office 'C:\Users\Public\Downloads\archive.tar' ./download.tar
+uu rm office 'C:\Users\Public\Downloads\archive.tar'
+uu put lab ./archive.tar /home/user/archive.tar
 ```
 
 这些命令都要求明确的目标与路径，支持 `--json` 和 `--timeout SECONDS`（默认 300 秒）。带空格的路径加引号；`--` 后的路径按原样处理。当前 `put` / `get` / `rm` 限定单文件，`rm` 不递归删除目录；目标需要提供 UU 文件协议。
@@ -101,7 +125,7 @@ SIGINT / SIGTERM / SIGHUP 或超时会取消所属传输并等待清理确认，
 ## 本机连接状态
 
 ```sh
-uu status windows --json
+uu status office --json
 uu connections --json
 ```
 
@@ -109,7 +133,7 @@ uu connections --json
 
 快照包含 `state`、`uptime_seconds`、`local_clients`、`sessions`、`terminal_sessions`、`cleanup_records`、`orphan_records` 与文件传输状态。`sessions` 是命名分组，`terminal_sessions` 是兼容保留的活跃终端与清理字段；`explicit_connection` 表示显式保持连接。数据只包含身份、数量和状态，不包含命令、输出或登录信息。`local_clients` 是当前本地请求数，不等于分组或终端数。`wire_session_id` 是内部传输编号，新接口操作终端使用 `terminal_id`。
 
-`stopped` 表示未发现可用后台，`starting_or_closing` 表示设备锁占用但 socket 尚不可用，`running_status_unavailable` 表示后台仍持锁但无法取得兼容快照。遗留 socket 单独标记 `stale_socket`，查询不删除它。旧后台不支持新操作时会在创建任务前拒绝，提示先结束本地任务并断开空闲连接。
+`stopped` 表示未发现可用后台，`starting_or_closing` 表示设备锁占用但 socket 尚不可用，`running_status_unavailable` 表示后台仍持锁但无法取得兼容快照。遗留 socket 单独标记 `stale_socket`，查询不删除它。`uu connections` 将无法检查的条目标记为 `inspection_failed`，其他设备照常显示。存在异常条目且无法确认当前连接时，请显式指定目标。旧后台不支持新操作时会在创建任务前拒绝，提示先结束本地任务并断开空闲连接。
 
 ## 保存目标别名
 
@@ -132,65 +156,68 @@ cp config.example.json config.json
 ```sh
 uu targets
 uu connect office
-uu connect                 # 使用默认目标
+uu connect                 # 回车选择默认目标
 ```
 
 `--config PATH` 或 `UU_HEADLESS_CONFIG` 可以指定其他配置位置。默认读取安装目录中的 `config.json`，从其他工作目录或短命令符号链接启动时也使用同一份配置。
 
-Windows 和 Linux 均已在 UU 账号中上线时，分别保存它们自己的设备 ID：
+多台设备分别使用自己的 UU 设备 ID。别名由你命名，例如 `office` 和 `lab`。
 
 ```json
 {
   "version": 2,
-  "default": "windows",
+  "default": "office",
   "targets": {
-    "windows": { "device_id": "WINDOWS_UU_DEVICE_ID" },
-    "linux": { "device_id": "LINUX_UU_DEVICE_ID" }
+    "office": { "device_id": "OFFICE_DEVICE_ID" },
+    "lab": { "device_id": "LAB_DEVICE_ID" }
   }
 }
 ```
 
 ```sh
-uu connect windows          # Mac → UU → Windows 连接
-uu connect linux            # Mac → UU → Linux 连接
+uu connect lab
 ```
 
-Linux 必须运行支持 UU 终端协议的被控端并在账号中可见。只存在 SSH 地址的 Linux 不能直接作为 UU 设备连接。
-
-目标配置仅接受 `device_id`。旧 `via` / `ssh` 目标和 `uu ssh` 入口已移除。旧平面配置中的 `uu_device_id` 仍映射为一个直接 Windows 目标，其他 SSH 字段不生成目标。Python `connect.py` 转发到直接连接，`--check` 转发到终端服务检查。
-
-`uu login` 给运行本程序的控制端登录。要从 Mac 进入 Linux Shell，Linux 还需要运行支持 UU 终端协议的被控服务并在账号中上线；只安装本项目控制端或只完成登录还不能接收连接。当前账号尚未发现可直连的 Linux 目标，所以这里的 `linux` 示例需要填写真正上线的 Linux UU 设备 ID 后才能使用。
+每个目标需在账号中上线并提供 UU 终端服务。目标配置仅接受 `device_id`。旧平面配置的 `uu_device_id` 沿用历史别名 `windows`，其他 SSH 字段不生成目标。`connect.py` 转发到直接连接，`--check` 转发到终端服务检查。
 
 ## 多 session 与终端管理
 
 `connect` 建立并复用到目标的连接，不创建 Shell；`session` 管理命名分组；`terminal` 管理各组内的 PowerShell / Shell。新建 session 不会创建终端，一个 session 可以有零个、一个或多个终端。
 
 ```sh
-uu connect windows
-uu session new windows dev
-uu session new windows build
-uu terminal new windows dev api         # dev/api，独立的 PowerShell
-uu terminal new windows dev logs        # dev/logs
-uu terminal new windows build api       # build/api，与 dev/api 不同
-uu sessions windows                     # 列出 dev / build 及各自的终端数
-uu terminal list windows dev            # 只看 dev 的终端
-uu terminal attach windows dev api       # 也可把 api 换成数字终端 ID
-uu terminal close windows dev logs  # 只结束指定终端
-uu session close windows dev            # 结束 dev 及其全部终端，保留 build
-uu disconnect windows                   # 关闭空闲连接，保留其他 session 和终端
+uu connect office
+uu session new office dev
+uu session new office build
+uu terminal new office dev api         # dev/api，独立的 Shell
+uu terminal new office dev logs        # dev/logs
+uu terminal new office build api       # build/api，与 dev/api 不同
+uu sessions office                     # 列出 dev / build 及各自的终端数
+uu terminal list office dev            # 只看 dev 的终端
+uu terminal attach office dev api       # 也可把 api 换成数字终端 ID
+uu terminal close office dev logs  # 只结束指定终端
+uu session close office dev            # 结束 dev 及其全部终端，保留 build
+uu disconnect office                   # 关闭空闲连接，保留其他 session 和终端
 ```
 
 分组由当前控制端保存，按目标、账号和控制端身份隔离，断开连接或重启后台不会丢失。它们不会自动同步到另一台控制端；UU App 本身仍显示各个真实终端。工具不会把已有的、未分组终端自动归入某个 session。
 
-定位方式固定为 **目标 / session 名称 / terminal 名称或数字 ID**，例如 `windows / dev / api`。`terminal list` 同时显示 `NAME` 与 `TERMINAL ID`；`dev/api` 和 `build/api` 可以同时存在，同一 session 内名称必须唯一。终端名称不能是纯数字，数字选择器始终表示 ID。
+终端按 **目标 / session 名称 / terminal 名称或数字 ID** 定位，例如 `office / dev / api`。`terminal list` 同时显示 `NAME` 与 `TERMINAL ID`；`dev/api` 和 `build/api` 可以同时存在，同一 session 内名称必须唯一。终端名称不能是纯数字，数字选择器始终表示 ID。
 
-`terminal new windows dev api` 创建保留终端，并显示名称、ID 和完整的 `uu terminal attach windows dev api` 命令。只新建，不自动进入；`terminal attach` 才是接入操作。省略名字会分配 `terminal-数字ID` 形式的名称，原有数字 ID 标准输出保持兼容，名称和接入提示写到标准错误；脚本推荐 `--json`，结果包含 `session`、`name`、`terminal_id`。
+`terminal new office dev api` 创建保留终端，并显示名称、ID 和完整的 `uu terminal attach office dev api` 命令。只新建，不自动进入；`terminal attach` 才是接入操作。省略名字会分配 `terminal-数字ID` 形式的名称，原有数字 ID 标准输出保持兼容，名称和接入提示写到标准错误；脚本推荐 `--json`，结果包含 `session`、`name`、`terminal_id`。
 
 已有旧终端不必删除重建：第一次由新后台读取旧记录时，补上自动名称并保留原 ID 和创建时间。数字 ID 的接入与关闭方式继续支持。名称仍保存在当前控制端的分组元数据中，不会重命名 UU App 的原生终端。
 
+使用当前设备时也可用 `uu session new dev`、`uu terminal new dev --name api` 和 `uu terminal attach dev api`。一次关闭多个终端时请明确指定设备。
+
+`uu shell` 和新版后台的交互式 `terminal attach` 遇到连接中断时，分别延迟 1、2、4 秒尝试重新接入。每次重新核对设备、分组 ID、终端 ID 和创建时间。终端已结束或身份变化时停止。已发送的按键和命令不会重放。
+
 按 **Ctrl+]** 或关闭本地窗口只分离，远端程序继续运行；Shell 内输入 `exit` 会结束该终端。单独关闭终端不会删除所属 session。
 
+在 Mac 上接入终端后，拖选文字并按 **⌘C** 复制，在需要输入的终端按 **⌘V** 粘贴。**Ctrl+C** 发给远端程序。macOS 默认把鼠标拖选留给本机终端。使用需要鼠标交互的远端应用时，可在接入时运行 `UU_TERMINAL_MOUSE=remote uu terminal attach office dev api`。Linux 控制端用 `UU_TERMINAL_MOUSE=local` 开启本地拖选。
+
 `session close` 只处理该组登记的终端：核对远端 ID 和创建时间后逐个关闭，已消失或编号被复用的记录只解除关联，不结束替代进程。关闭组内正在接入的终端会让对应本地客户端退出，其他组的客户端继续工作。中途失败保留未完成的分组记录，可以核对后重试。
+
+**错误码 2007 表示 UU 拒绝了旧版客户端。** 官方应用和 uu-headless 使用各自的协议客户端。更新本项目后，在项目根目录运行 `python3 scripts/build.py --install` 重建内置后端，再用 `uu check` 验证默认目标。启动器收到版本拒绝后立即返回。构建脚本会将旧版上游源码及其中的本地改动保存在 `.build/previous-*/upstream`。
 
 显式 `connect` 会保持空闲连接，直到 `disconnect` 或传输失效。其他命令隐式建立的连接仍在最后一个客户端离开后空闲约 10 秒退出。`disconnect` 有活跃客户端时拒绝执行；它不删除保留的 session 或终端。
 
@@ -222,7 +249,7 @@ uu cleanup office --forget RECORD_ID # 仅忘记指定本地记录，不删除�
 
 ```sh
 uu check office
-uu check linux
+uu check lab
 ```
 
 检查输出 JSON，查询所选 UU 设备的终端服务与会话清单，不创建远端 Shell，`kind` 为 `terminal-service`。

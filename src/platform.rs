@@ -105,6 +105,7 @@ pub fn first_login_command(root: &Path) -> Result<Command, String> {
         .env("UU_CONFIG", path)
         .env("UU_LOGIN_WINDOW", "0")
         .env("RUST_LOG", "off")
+        .env_remove("UU_BASE_URL")
         .env_remove("UU_LOGIN_QR_PNG")
         .env_remove("UU_TERMINAL_DIAGNOSTICS");
     Ok(command)
@@ -171,7 +172,9 @@ impl Login {
                 command
             }
         };
-        command.env("RUST_LOG", "warn");
+        // The updated viewer supports custom servers. Never redirect a
+        // controller login through an inherited shell setting.
+        command.env_remove("UU_BASE_URL").env("RUST_LOG", "warn");
         command
     }
 }

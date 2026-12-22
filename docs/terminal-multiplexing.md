@@ -4,20 +4,22 @@
 
 ## 使用
 
+示例用 `office` 代表目标。将它换成自己的配置别名或 UU 设备 ID。
+
 ```sh
-uu connect windows
-uu session new windows dev
-uu session new windows build
-uu terminal new windows dev api
-uu terminal new windows dev logs
-uu terminal new windows build api
-uu terminal new windows build logs
-uu sessions windows
-uu terminal list windows dev
-uu terminal attach windows dev api
+uu connect office
+uu session new office dev
+uu session new office build
+uu terminal new office dev api
+uu terminal new office dev logs
+uu terminal new office build api
+uu terminal new office build logs
+uu sessions office
+uu terminal list office dev
+uu terminal attach office dev api
 ```
 
-在不同 Ghostty 窗口里接入不同终端即可并行操作。每个终端有自己的进程、变量、目录和输入输出；同组内的两个 PowerShell 也互不混流。
+在不同 Ghostty 窗口里接入不同终端即可并行操作。每个终端有自己的进程、变量、目录和输入输出；同组内的两个 Shell 也互不混流。
 
 | 操作 | 作用 | 保留内容 |
 | --- | --- | --- |
@@ -33,13 +35,13 @@ uu terminal attach windows dev api
 
 以上管理查询支持 `--json`，交互 `terminal attach` 不使用 JSON。Shell 内的 `exit` 会结束该终端。旧 `new / attach / close / list / terminal` 平面入口继续处理未分组的原生终端，推荐新脚本使用分层入口。
 
-名称按 session 分开：`windows/dev/api` 和 `windows/build/api` 是不同终端，实际命令使用空格分隔这三个选择条件。列表同时显示名称和数字 ID，数字 ID 也始终能用于接入和关闭。重复名称在创建远端 Shell 前拒绝；包含多个名称的关闭请求会先确认全部选择条件。
+名称按 session 分开：`office/dev/api` 和 `office/build/api` 是不同终端，实际命令使用空格分隔这三个选择条件。列表同时显示名称和数字 ID，数字 ID 也始终能用于接入和关闭。重复名称在创建远端 Shell 前拒绝；包含多个名称的关闭请求会先确认全部选择条件。
 
 显式名字创建后的文本示例：
 
 ```text
 终端 / Terminal: api   ID: TERMINAL_ID   Session: dev
-Attach: uu terminal attach windows dev api
+Attach: uu terminal attach office dev api
 ```
 
 省略名字时自动分配 `terminal-数字ID`，为旧脚本保留数字 stdout，接入提示放在 stderr。`--json` 返回 `session`、`name`、`terminal_id` 和 `persistent`。旧版成员记录读取时补全名字，不创建新的远端终端；下次修改元数据时再提交新版格式。

@@ -62,7 +62,7 @@ pub fn json_output(command: &mut Command, timeout: Duration) -> Result<Value, St
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| "无法启动设备查询 / Cannot start device query")?,
+            .map_err(|_| "Cannot start device query")?,
     ));
     let mut stdout = child
         .child()
@@ -75,7 +75,7 @@ pub fn json_output(command: &mut Command, timeout: Duration) -> Result<Value, St
     loop {
         drain(&mut stdout, &mut bytes, 1024 * 1024 + 1);
         if bytes.len() > 1024 * 1024 {
-            return Err("设备响应过大 / Device response exceeds limit".into());
+            return Err("Device response exceeds limit".into());
         }
         if let Some(status) = child
             .child()
@@ -84,13 +84,13 @@ pub fn json_output(command: &mut Command, timeout: Duration) -> Result<Value, St
         {
             drain(&mut stdout, &mut bytes, 1024 * 1024 + 1);
             if !status.success() {
-                return Err("设备查询失败；请确认 UU 登录与服务状态 / Device query failed; check UU login and service state".into());
+                return Err("Device query failed; check UU login and service state".into());
             }
             return serde_json::from_slice(&bytes)
-                .map_err(|_| "设备查询响应无效 / Invalid device query response".into());
+                .map_err(|_| "Invalid device query response".into());
         }
         if Instant::now() >= deadline {
-            return Err("设备查询超时 / Device query timed out".into());
+            return Err("Device query timed out".into());
         }
         std::thread::sleep(Duration::from_millis(20));
     }

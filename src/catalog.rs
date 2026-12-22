@@ -15,7 +15,7 @@ pub fn devices(root: &Path) -> Result<Value, String> {
     command.arg("device-list-json");
     let value = crate::process::json_output(&mut command, Duration::from_secs(20))?;
     if !value.is_array() {
-        return Err("设备列表响应无效 / Invalid device list response".into());
+        return Err("Invalid device list response".into());
     }
     Ok(value)
 }
@@ -98,7 +98,7 @@ pub fn choose_device(root: &Path, config: &Config) -> Result<Option<Connection>,
             Ok(rows) => rows,
             Err(error) if config.targets.is_empty() => return Err(error),
             Err(_) => {
-                eprintln!("无法获取在线状态，仅列出本地目标 / Showing configured targets only");
+                eprintln!("Device discovery failed. Showing configured targets only.");
                 Value::Null
             }
         };
@@ -215,14 +215,14 @@ fn select(
             )?;
         }
         if visible.is_empty() {
-            writeln!(output, "没有匹配设备 / No matches")?;
+            writeln!(output, "No matches")?;
         }
         if let Some(text) = &search {
-            write!(output, "/ {text}   ↑↓ 选择  Enter 连接  Ctrl+U 清除")?;
+            write!(output, "/ {text}   ↑↓ Select  Enter Connect  Ctrl+U Clear")?;
         } else {
             write!(
                 output,
-                "↑↓ 或序号  Enter 连接  / 搜索  R 刷新  Q 退出  {digits}"
+                "↑↓ or number  Enter Connect  / Search  R Refresh  Q Quit  {digits}"
             )?;
         }
         output.flush()?;

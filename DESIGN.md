@@ -1,36 +1,35 @@
-# UU 连接工具设计
+# UU controller design
 
-连接固定为 **控制端 → UU → 目标设备**，终端和文件操作都访问目标自身。设计目标是让任意具备控制端能力的设备，通过 UU 连接另一台具备被控能力的设备。macOS、Windows、Linux 都可以承担控制端或被控端角色，角色由当次连接决定。用户选择目标，UU 建立对应的连接，远端提供自己的终端能力。
+The controller connects to a target through UU. The target supplies the shell and file services. The command model is the same for every target platform. The current controller runs on macOS and Linux. A Windows controller would need sign-in, console, IPC, and build support.
 
-当前实现范围：本项目控制端已实现 macOS 和 Linux；Windows 控制端尚未实现。Mac → Windows、Mac → Linux 是目标组合的两个例子，不是架构对控制端的永久限制。Linux 直接目标使用它自己的 UU 设备 ID，不经过另一台 Windows。
+## Terminology
 
-## 统一术语
-
-业务模型固定为 **目标 → 连接 → 多个 session → 每个 session 下多个终端**。会话（session）和终端分别管理，不再把一个 Shell 称为 session。
-
-| 对象 | 含义 | 标识与生命周期 |
+| Object | Identity | Lifetime |
 | --- | --- | --- |
-| 目标 Target | 希望访问的 UU 设备 | 设备自身的 `device_id`，可配置别名 |
-| 连接 Connection | 本机到目标的逻辑 UU 通路 | 建立、复用、断开；同一目标共享后台 |
-| 会话 Session | 有名称的终端分组，一条连接下可管理多个 | 名称及持久 UUID；新建、列出、关闭 |
-| 终端 Terminal | 实际运行的独立 PowerShell / Shell 环境及其子进程 | 远端稳定 `terminal_id`；新建、接入、分离、结束 |
-| 传输通道 | 内部协议承载机制 | 后台维护，不作为用户创建对象 |
+| Target | UU device ID, optionally addressed by a local alias | The device on the account |
+| Connection | One local broker per device | Explicitly held or released after an idle timeout |
+| Session | Name and persistent UUID | A local group of zero or more terminals |
+| Terminal | Stable remote ID and original creation time | A remote shell and its child processes |
+| Transport route | Wire ID | One stream within the peer |
 
 ```mermaid
 flowchart LR
-    C[UU 连接] --> A[session: dev]
-    C --> B[session: build]
-    A --> A1[PowerShell 1]
-    A --> A2[PowerShell 2]
-    B --> B1[PowerShell 3]
-    B --> B2[PowerShell 4]
+    C[UU connection] --> A[dev]
+    C --> B[build]
+    A --> A1[api]
+    A --> A2[logs]
+    B --> B1[api]
+    B --> B2[logs]
 ```
 
-session 分组在当前控制端持久保存，按目标、账号和控制端身份隔离。UU 原生 TERM 协议中的 `session_id` 对应本模型的一个终端；本工具的命名分组不会自动同步到其他控制端，也不会改变 UU App 的原生对象。已有未分组终端保持原状，不自动获得分组归属或删除权限。
+UU's native TERM `session_id` identifies a terminal. A named group belongs to one controller, account, and target. The official app can see the remote terminals. Group metadata stays on the controller that created it. Existing ungrouped terminals remain outside managed groups.
 
-## 公共接口
+## Public interface
 
 ```text
+uu login
+uu devices [--json]
+uu targets [--json]
 uu connect [TARGET] [--json]
 uu shell [TARGET]
 uu disconnect [TARGET]
@@ -46,12 +45,12 @@ uu terminal attach [TARGET] SESSION NAME_OR_ID
 uu terminal close SESSION NAME_OR_ID [--json]
 uu terminal close TARGET SESSION NAME_OR_ID... [--json]
 uu exec [TARGET] [OPTIONS] -- PROGRAM [ARGS...]
+uu exec [TARGET] [OPTIONS] --command SCRIPT
+uu exec [TARGET] [OPTIONS] --stdin
 uu ls TARGET REMOTE [--json]
 uu put TARGET LOCAL REMOTE [--json]
 uu get TARGET REMOTE LOCAL [--json]
 uu rm TARGET REMOTE [--json]
-uu devices [--json]
-uu targets [--json]
 uu cleanup [TARGET] [--json]
 uu cleanup [TARGET] --list [--json]
 uu cleanup TARGET --forget RECORD_ID
@@ -59,44 +58,13 @@ uu status [TARGET] [--json]
 uu check [TARGET]
 ```
 
-- `connect` 只建立或复用连接，并明确保持其空闲生命周期，不创建 Shell。隐式建立的连接仍在最后一个本地客户端离开约 10 秒后退出。
-- `session new` 仅创建空分组；`sessions` 是 `session list` 的短入口，返回名称、UUID、创建时间及登记终端数。
-- `terminal new` 在指定组中创建可命名的保留终端；先登记临时清理意图，确认远端稳定 ID 和原始创建时间，将其保存到分组后，才分离并解除自动清理责任。创建失败仍由外层归属句柄处理。
-- `terminal attach` 同时核对组成员资格、稳定 ID 和创建时间，拒绝跨组接入以及编号复用。离开本地客户端只分离，远端 Shell 继续运行。
-- `terminal close` 只结束指定组内的指定成员，保留组；`session close` 关闭该组全部成员，最后删除组。每个成员的关闭进度独立持久保存，失败或取消不抹去尚未完成的记录。
-- 关闭操作不会删除替代进程：远端记录缺失或创建时间变化时，只清除失效的关联。主动关闭成员会通知对应的本地客户端退出，其他组继续工作。
-- `disconnect` 只结束空闲通路，不删除保留分组或终端；活跃客户端、握手和清理期间拒绝执行。
-- `exec` 的临时执行终端不加入用户分组，完成后清理；文件操作也不创建用户终端。
-- `devices` 只读发现账号设备，`targets` 读取本地别名；`check` 检查原生终端服务，不创建 Shell。
-- `cleanup` 继续处理确认归属的临时终端残留，不批量删除用户保留的分组或终端。离线清理记录的检查和显式遗忘保持原有约束。
+Running `uu` alone prints help. Interactive `connect` merges aliases and account devices by ID, excludes the controller, and accepts navigation, search, numeric selection, and refresh. Explicit targets take precedence. JSON and noninteractive connect requests use a configured default or sole target when the user omits the device.
 
-旧平面 `new / attach / close / list / terminal` 入口保持兼容，操作原生未分组终端；旧 JSON 的 `session_id` 仍是远端终端 ID。新入口通过 `session_groups`、`connection_session` 能力协商拒绝旧后台，不强制替换活跃连接。
+For other commands with optional targets, the launcher inspects local brokers and prefers the sole explicitly held connection. An implicit connection cannot redirect subsequent commands. With no active selection, the launcher uses the configured default or sole target. Ambiguous state requires an explicit choice.
 
-### 持久分组与传输
+The legacy flat commands `new`, `attach`, `close`, `list`, and `terminal` operate on ungrouped terminals. The launcher negotiates `connection_session`, `session_groups`, `terminal_names`, `ensure_shell`, and `verified_attach` before using newer operations. A running broker retains its executable until shutdown. Older brokers can still support numeric attachment and unnamed creation.
 
-私有分组文档只记录组名、UUID、终端名称、稳定终端 ID 和初始创建时间，不记录命令、输出或凭据。目录权限为 700、文件为 600，读取拒绝 symlink / 特殊文件、错误身份、格式错误和超限文档；写入使用随机暂存、同步和原子替换。单个 profile 最多 128 个分组、1024 个登记终端。
-
-终端名称在一个 session 内唯一，允许不同 session 使用同名终端。纯数字选择器保留给稳定 ID，名字不允许纯数字或以连字符开头。创建前检查名称，OPEN、归属确认、成员登记与保留交付共用 OPEN 锁，重复创建不会分配多余远端 Shell。接入的名称解析在后台同一锁内完成，随后仍核对成员创建身份；关闭名称列表时先完整解析，缺失名称不会导致部分关闭。
-
-分组文档版本 2 保存终端名称。版本 1 缺少名称的旧成员在内存中补为 `terminal-数字ID`，不改变 ID、创建时间或远端进程；后续成功修改才写入版本 2。自动名字与已有名字冲突时选择未占用后缀。版本 2 的缺失或重复名字被拒绝，不猜测应选择哪个成员。
-
-新命名功能通过 `terminal_names` 协商。旧后台仍能处理无名称创建、数字 ID 接入和关闭；名称操作在发送新请求前拒绝，不强制重启后台。新建显式命名终端的文本结果显示名称、ID 和安全引用的接入命令；原无名称调用保留数字 stdout，并在 stderr 提示名称与接入命令。
-
-session 名称可复用，但 UUID 不复用。远端 OPEN 期间组被关闭并以同名重建时，旧请求不能把终端写入新组。新建终端的成员关系在解除临时清理责任之前保存；崩溃后可能出现已结束的成员记录，列出时标记为 exited，后续显式关闭安全解除失效关联。
-
-同一目标的所有终端复用一个信令 WebSocket 和一个 WebRTC peer。新建终端选择随机正值起始传输编号并递增，排除远端已有 ID 与本地活跃编号；当前 peer 内不重复分配新建编号。清单差异确认终端归属，正值 OPEN 帧头本身没有删除权限。接回沿用兼容协议，输出、尺寸变化和分离按回复确认的传输编号处理。旧被控端共享编号 `0` 时仍保留并发保护。
-
-诊断中的历史字段 `wire_session_id` 仍表示内部传输编号，`terminal_sessions` 仍是旧 IPC 活跃终端字段；新增 `sessions` 表示命名分组，`explicit_connection` 表示显式保持连接。详细验证见[会话与终端说明](docs/terminal-multiplexing.md)。
-
-无参数显示帮助。交互式 `uu connect` 在本机终端合并账号设备和本地别名，支持方向键、数字、搜索和刷新。非交互式连接以及 `--json` 使用指定设备或配置默认值。其余省略目标的操作从本机后台快照选取唯一显式保持的连接，再回退到配置默认值或唯一目标。切换设备前先断开旧连接。
-
-`uu shell` 通过 `EnsureShell` 在后台串行检查和创建 `default/main`。若旧终端已退出或编号已复用，后台只移除旧成员登记，再创建新的终端。检查到重复编号或缺失创建时间时返回错误。临时终端在初次确认归属时取得了创建时间的，保留和清理前也要复核该时间。
-
-接入客户端用 `verified_attach` 能力协商，后台在同一把打开锁内核对分组 UUID、终端 ID、创建时间和实时设备清单。传输中断通过子进程专用退出码 75 通知启动器，最多进行三次退避重试。重连复用同一设备和终端身份，显式连接恢复保持状态。退出、分离和接入被拒绝时停止。旧后台仍支持原有的手动接入。
-
-## 直接目标
-
-配置版本 2：
+## Direct targets
 
 ```json
 {
@@ -109,97 +77,92 @@ session 名称可复用，但 UUID 不复用。远端 OPEN 期间组被关闭并
 }
 ```
 
-示例 ID 必须替换成已上线设备自己的真实 UU ID。所有目标使用 UU 的终端协议，Shell 类型由被控端决定；目标类型不会改变连接层数。配置中的 `via` / `ssh` 被拒绝，公共入口没有自动 SSH 跳转。
+Substitute real device IDs from `uu devices`. A target contains its own `device_id`. The parser rejects `via` and `ssh`. Legacy flat files retain `uu_device_id` under the historical alias `windows`. Loading a file leaves it intact and ignores old SSH fields. The compatibility script `connect.py` invokes `connect` or `check`.
 
-旧平面配置只保留 `uu_device_id` 对应的一个直接目标，沿用历史别名 `windows`；历史 SSH 字段不生成别名。配置读取不改写用户文件。Python `connect.py` 直接转发 `connect` 或 `check`，原来的 `uu ssh` 入口明确报错并引导使用 `uu connect TARGET`。
+Signing in sets up the local controller identity. Receiving connections requires a compatible host service on the target. The public API currently covers terminals and files. Future port forwarding would require separate validation of peer sharing, identity conflicts, and host support.
 
-控制端登录与目标被控服务是两件事。Linux 上运行 `uu login` 只准备本机控制端身份；从其他设备连接该 Linux 仍需要它运行 UU 终端被控服务、上线并提供自己的 UU ID。
-
-## 运行结构
+## Runtime and platform boundaries
 
 ```mermaid
 flowchart LR
-    A[设备 A：控制端] --> P[本机平台适配]
-    P --> U[UU 连接与会话核心]
-    U <-->|UU 协议| B[设备 B：被控端]
-    B --> T[设备 B 的终端能力]
+    A[Controller] --> P[Local platform adapter]
+    P --> U[Connection broker]
+    U <-->|UU protocol| B[Remote host]
+    B --> T[Shell and file services]
 ```
 
-A、B 可以分别是 macOS、Windows 或 Linux；是否可用取决于两端是否实现对应能力。当前连接管理保护仍会阻止未经验证的跨设备并发。
+`uu` is the short entry for `uu-headless`. The Rust launcher resolves the device and runs the foreground client with the caller's TTY. Managed shells supervise the client for reconnects. The same backend executable provides both client and broker modes. Each attached foreground uses the caller's terminal directly.
 
-`uu` 是 `uu-headless` 的短入口。终端接入命令完成目标解析后通过 `exec` 变为 Rust 终端客户端，不增加一层 PTY。共享后台和本地终端客户端由同一个协议二进制提供不同运行模式。
+| Component | Responsibility |
+| --- | --- |
+| `src/cli.rs`, `src/config.rs` | Commands, alias validation, and target resolution |
+| `src/catalog.rs` | Read-only discovery and interactive device selection |
+| `src/broker.rs` | IPC, startup locks, status, and shutdown |
+| `src/shell.rs` | Persistent identity and reconnect policy |
+| `src/platform.rs`, `scripts/credentials.swift` | Authentication sources, platform checks, and state paths |
+| `scripts/build.py`, `UPSTREAM.txt`, `macos-headless.patch` | Pinned upstream checkout, protocol changes, builds, and installation |
 
-登录来源由 `src/platform.rs` 选择：macOS 默认调用预编译 Swift 辅助程序，在内存中读取官方 App 登录并传给子进程；Linux 读取本机现有兼容客户端的私有登录文件，清除可覆盖账号的继承环境变量。`UU_HEADLESS_AUTH_CONFIG` 可以显式选择私有登录文件，文件校验失败时不会启动网络进程。两种方式均不通过本地终端 IPC 传递凭据，不写第二份令牌文件。Linux 的 `uu login` 在本人交互终端复用上游已验证的设备初始化和扫码确认流程；登录期间持有身份连接锁，保存采用私有随机暂存、同步与原子替换，保留原有设备身份。终端模式只使用名义屏幕元数据，不调用捕获模块，不导出登录码图片。
+macOS uses a compiled Swift helper to pass an existing app login to the child in memory. Linux reads a compatible private login file. The launcher clears inherited account overrides. An explicit `UU_HEADLESS_AUTH_CONFIG` must pass ownership, permissions, and structure checks before network startup. Terminal IPC carries no credentials.
 
-目标解析只返回该设备自身的 UU ID。macOS 的运行目录保持 `/private/tmp/uu-headless-UID`，Linux 使用 `/tmp/uu-headless-UID`，目录、锁和 socket 均检查当前用户及私有权限。
+Linux sign-in holds the identity lock during device initialization and QR confirmation. Saving uses a private temporary file, synchronization, and atomic replacement while retaining the device identity. Terminal mode uses nominal display metadata and keeps desktop capture disabled. The headless build uses English diagnostics regardless of the host locale. User data and remote output retain their original language.
 
-## 连接共享与退出
+Runtime paths are `/private/tmp/uu-headless-UID` on macOS and `/tmp/uu-headless-UID` on Linux. The launcher validates ownership and private permissions for directories, locks, and sockets. The Linux `headless-tools` build skips the display engine, GTK, screen capture, and desktop input injection.
 
-同一 UU 设备的别名和本地客户端复用一个连接后台。具备可区分终端传输地址的被控端可以并发接入多个终端；旧被控端的共享编号 `0` 兼容限制见上文。终端 ID 与内部传输地址分开维护。设备锁覆盖启动竞态；本机身份连接锁防止连接另一设备时复用相同身份新建竞争信令连接。旧后台没有账号锁时，也检查其仍存活的私有 socket。
+## Connection sharing and shutdown
 
-现阶段同一信令身份的跨设备并发没有安全共存保证，因此另一设备仍在使用时拒绝新建后台。macOS 查询官方 UU 连接状态，已有远控或无法确认状态时保守停止；Linux 通过 `/proc` 仅读取进程名与所有者，同用户的其他原生 UU 主机或控制端仍在运行时拒绝另启后台。后者是保守的进程检测，不等同于查询远控活跃状态。既有共享后台在检查前复用，不修改其他 App 或服务。
+One signaling WebSocket and WebRTC peer serve all local clients for a device. Aliases pointing to the same device share that broker. A per-device lock serializes startup. An inherited identity lock prevents competing connections to different devices. Older brokers are detected through live private sockets.
 
-- 本次新建的会话：退出、Ctrl+]、EOF 或终止信号触发清理，等待远端确认。
-- 已有会话：退出本地客户端时只发送分离；用户在远端输入 `exit` 或调用 `close` 则会结束它。
-- 归属不明：保留，不根据后续偶然出现的会话猜测归属。
-- 最后一个本地客户端离开：隐式连接约 10 秒空闲后退出；显式 connect 保持连接，直到 disconnect 或传输失效。
-- 主动断开：重试已登记的待清理项，返回是否确认及待处理 ID；调用方还等待设备锁释放，确认后台已经退出。
-- 网络断开：清理无法确认时报告 ID，不自动反复重入信令房间。
+The launcher first tries an existing broker. Before starting a new one, macOS checks official app activity and stops if the result is unknown or busy. Linux checks process owners and names in `/proc` for other native UU hosts or viewers. This process check is conservative and cannot establish remote-control activity.
 
-## 非交互任务
+- Explicit connections remain open until disconnect or transport loss. Implicit connections expire after about ten idle seconds.
+- Closing a temporary client triggers cleanup and waits for acknowledgement. Leaving a retained shell detaches the stream. An explicit close or remote `exit` ends the terminal.
+- Active clients, pending handshakes, and cleanup tasks prevent manual disconnect. Shutdown retries outstanding cleanup, reports unresolved IDs, and waits for the device lock to be released.
+- Failed launches release their lock after the child has been reaped. A successful launcher leaves the inherited lock with the broker.
 
-`exec` 与交互终端共享设备后台，通过 `OpenExec` 创建有持久归属的临时会话。后台从首次确认归属的 LIST 记录中识别 Shell 并传递枚举。前台收到带随机标识的 READY 后分块发送编码输入。POSIX 尝试关闭临时 PTY 的回显，使用 BEGIN 和 END 帧确定合并输出与结束码。
+## Persistent groups and reattachment
 
-Windows 用无回显按键接收压缩的执行请求。原生程序通过 `ProcessStartInfo` 接收按 Windows CRT 规则引用的参数，PowerShell 脚本经子进程标准输入传递。两条管道并发读取，数据和退出码按序号、通道、内容组成记录，每条记录附带 SHA-256。前台只接收属于本次请求且校验通过的连续记录。发送端保留最多八条记录，收到整批确认后清空临时控制台再发送下一批。确认超时会重发缓存记录，接收端去重。最终退出记录由会话关闭确认。重试耗尽或缺失最终记录时执行失败。
+The private metadata document stores group names, UUIDs, terminal names, stable IDs, and creation times. A profile holds up to 128 groups and 1,024 terminals. Reads reject symlinks, special files, invalid identities, oversized documents, and malformed metadata. Updates use private staging, synchronization, and atomic replacement.
 
-非交互前台不读取 TTY，也不创建本地 PTY。脚本管道、信号和超时均有独立取消路径；单独的完整帧读取任务持续处理 IPC，避免中途取消 `read_exact` 后把残余数据错当成清理回复。关闭请求以后继续等待 `Closed`，不以客户端进程退出代替远端确认。前台异常退出时，后台仍负责已登记会话。
+Names are unique per group. Purely numeric selectors address IDs, and terminal names cannot start with a hyphen. Version 1 entries receive unique `terminal-ID` names in memory. The next successful update writes version 2. Missing or duplicate names in version 2 cause an error.
 
-Windows 结果标为 `separate_pipes`，保留各流原始字节和兼容的合并视图。POSIX 结果标为 `merged_terminal`。输入与输出有独立大小限制，诊断日志和恢复记录仅保存管理信息。
+The broker serializes name resolution, creation, ownership checks, and handoff under the open lock. A recreated group has a new UUID. An earlier open cannot register a terminal in its replacement. The broker saves membership before detaching and releasing temporary ownership. An interrupted creation can leave an exited entry that an explicit close can retire.
 
-## 共享文件传输
+`EnsureShell` checks `default/main` under the same lock. If that terminal disappeared or its ID was reused, the broker retires only its stale membership. Duplicate IDs or uncertain timestamps stop the operation. Verified attachment compares group UUID, stable ID, and creation timestamp against the current membership and host inventory.
 
-后台将同一 WebRTC peer 的 CONTROL / BINARY 与 FILE 消息分给终端和文件工作者。Windows 实机确认 `capture_type=8` 的连接能够处理 FTP 请求，文件操作无需再建信令连接。路由器由外层清理注册表持有，终端或文件操作被取消后仍保持收包，直到双方清理完成；队列溢出明确结束传输，不无限积压内存。
+After transport loss, the foreground backend signals the supervisor with exit code 75. The supervisor retries after 1, 2, and 4 seconds. Broker startup, capability checks, pin restoration, and interrupted verified handshakes share the retry budget. A stable attachment of at least 30 seconds resets it. The supervisor reuses the same identity and never replays user input. Explicit refusals, detach, and remote exit end the attempt.
 
-内部文件传输通道只有一个接收游标，因此使用独占任务槽。并行文件请求直接拒绝，不会取消已有传输。IPC 客户端 EOF、Close 或整个后台关闭都会通知当前任务，文件工作者独立存活，先结束远端窗口，再返回 `FileDone`。上传取消匹配远端完成回复；下载取消持续拒绝未完成块直到任务结束。无法确认时标记通道不可复用。
+The broker assigns increasing positive wire IDs from a randomized starting point. It excludes inventory IDs and active routes and never reuses a creation route within the peer. Hosts returning shared route zero support only one active attachment. See [Terminal multiplexing](docs/terminal-multiplexing.md).
 
-下载使用 0700 暂存目录和 0600 文件，通过同文件系统 hard link 独占提交单文件，不覆盖竞态创建的目标；失败移除本任务暂存。上传的远端同名检查不是原子独占创建，协议现有限制在说明中明确列出。不把任务结束或本地文件关闭当作远端确认，也不把远端删除权限视为天然可用。
+## Noninteractive execution
 
-## 被动诊断与能力检查
+`OpenExec` creates an owned temporary terminal. The broker reads the shell descriptor from the inventory row that established ownership. Only a recognized shell enum reaches the launcher. The client sends encoded input after a randomized READY marker. POSIX attempts to disable echo and uses BEGIN and END markers around merged terminal output.
 
-`Inspect` 只生成本地内存及持久记录元数据的快照，`Features` 只返回本地协议能力。两类请求与 Ping 都不刷新空闲期限；真正的终端、文件及管理任务完成后刷新期限。查询自身不计入返回的本地客户端数，不查询远端 Shell，也不触发归属恢复。
+Windows reads compressed input without echo. Native argv uses Windows CRT quoting. PowerShell scripts travel over child stdin. The wrapper drains stdout and stderr concurrently and sends records containing sequence, channel, content, and a SHA-256 digest. The reader accepts only consecutive verified records. The sender caches eight records, waits for acknowledgement, and clears the temporary console between batches. Lost acknowledgements trigger retransmission and deduplication. Closing the session acknowledges the final exit record. Exhausted retries or a missing final status fail the job.
 
-启动器先通过只读能力查询确认现有后台支持 `exec` 或文件协议，再请求创建任务。旧后台缺失能力时明确拒绝，不强制中断任务或偷换进程。连接列表通过已有私有 socket 与设备锁辨别在线、过渡状态、不可查询和遗留路径；不创建、删除本地路径，不读取账号凭据。
+The foreground reads IPC frames in a dedicated task so cancellation during a partial read cannot corrupt the cleanup acknowledgement. It waits for `Closed` after requesting closure. If the client dies, the broker retains ownership. Input and output limits are independent. Windows exposes `separate_pipes` and a merged compatibility view. POSIX exposes `merged_terminal`.
 
-## 持久归属与恢复
+## File transfers
 
-每次新建会话在 OPEN 前同步保存意图，在确认归属后记录会话 ID 和初始清单中的正值 `created_at_ms`。记录限定于目标设备、账号及控制端身份，并用随机后台实例标识区分当前任务和旧任务。只保存显式允许的编号、时间与身份指纹，终端内容和凭据不进入记录。
+The broker routes CONTROL, BINARY, and FILE messages on the shared peer. A Windows host has served file requests on a `capture_type=8` connection. A single receive cursor requires an exclusive transfer slot. A second file job gets a busy error. Terminal jobs continue independently.
 
-下一次新建远端终端前检查旧记录；`cleanup` 可以明确触发核对。一般目标只有身份、编号、创建时间一致且远端为 `detached` 时自动 KILL，随后重新查询确认。已消失或 ID 被复用时结束旧记录。无创建时间、无 OPEN 确认、身份不同、网络失败或核对超时均保留，不根据稍后出现的会话猜测归属。协议不提供原子的“比较创建时间后删除”操作，核对和 KILL 是相邻请求。
+Client EOF, Close, or broker shutdown triggers cancellation. The worker finishes the remote transfer window before returning `FileDone`. Upload cancellation matches the remote completion reply. Download cancellation rejects outstanding blocks until the transfer ends. Unconfirmed cleanup disables channel reuse. Queue overflow ends the transfer with an error.
 
-真实 Windows 验证显示：原后台被 SIGKILL 后，原生清单仍报告 `state:running`，并提供 `created_at_ms`、`last_active_ms` 和 Windows Shell 描述；它没有可靠的接入状态标志。新建会话的初始归属清单符合该已验证形状时，版本 2 记录 `windows_ephemeral` 策略，仅用于本工具默认临时会话。恢复仍要求旧后台、同账号/控制端和同创建身份，额外间隔 250 毫秒复查活动、状态及创建时间；活动变化或信息不足时保留。版本 1 记录默认 `detached_only`，升级不追认该策略。
+Downloads use a private `0700` directory and `0600` file. A same-filesystem hard link publishes the result exclusively. Failure removes only the job's staging files. Remote uploads check for an existing name, but the protocol lacks atomic exclusive creation. Remote file permissions still apply.
 
-Windows 策略以本工具临时会话的生命周期为边界，`running` 不再单独被当作有人接入的证明。当前后台记录受到保护，同一控制端的显式 `attach` 会解除清理责任。该协议无法查询其他设备或官方客户端是否另行接回了同一个临时任务；250 毫秒的活动复查不能提供跨控制端的排他保证，长期保留任务应通过原控制端接回、解除记录。
+## Passive diagnostics
 
-`sessions` 与直接目标 `check` 不触发恢复删除。显式 `attach` 在 OPEN 确认后移除该会话旧的持久记录和空闲清理句柄，保留接回任务的意图。手动恢复和断开在主服务循环中排斥活跃客户端；新建会话的恢复受 OPEN 锁保护，并跳过当前后台的所有记录。
+`Inspect`, `Features`, and Ping leave the idle deadline intact. Inspection excludes its own client and reads only local metadata. `sessions` contains named groups, `terminal_sessions` describes active terminals, and `wire_session_id` identifies an internal route. `explicit_connection` records the pin.
 
-状态位于用户持久目录，独立于 `/tmp`；每设备文件有跨进程锁、私有权限、原子替换及文件/目录同步。坏记录或未知版本保留原文件并报错。离线检查不创建目录、不需要登录或网络；忘记记录前获取同一设备启动锁，防止后台启动或运行时丢失其清理责任。恢复不追认本版以前的会话，也不额外安装常驻服务。
+Inspection checks existing locks and sockets without creating or deleting paths. An invalid endpoint produces an individual `inspection_failed` entry. The launcher requires explicit selection when the current device cannot be established. The capability check precedes job creation.
 
-## 后续网络通道
+## Ownership and recovery
 
-当前公共接口只访问目标设备自身。未来如增加 UU TCP 转发，需另行设计并验证。上游已有端口映射实现，但它与终端连接的共享、身份冲突及 Windows 实机兼容仍需单独验证。本版没有把它包装成已完成的通用隧道或 VPN，也不暴露未经验证的 `proxy` / `forward` 命令。
+Before OPEN, the broker synchronously records intent. After identification, it records the stable ID and positive `created_at_ms` from the first inventory. Records include the target, account and controller fingerprints, and a random broker identity. The journal excludes commands, terminal output, and credentials.
 
-## 平台适配边界
+The next creation or explicit `cleanup` checks old records. Ordinary recovery requires a matching detached terminal, then verifies removal after KILL. A missing ID or changed timestamp retires the old record. Missing confirmation, incomplete identity, network errors, and timeout leave records pending. The protocol performs comparison and KILL in separate requests.
 
-公共命令和目标模型不按操作系统分叉。连接核心负责设备发现、UU 信令、数据通道、会话编号和清理；平台适配负责本机差异。
+Native Windows can report `running` even after the previous broker dies. Eligible version 2 temporary records use `windows_ephemeral`. Recovery checks the owner and creation identity, waits 250 ms, and checks state and `last_active_ms` again. Any activity change blocks cleanup. Older records use `detached_only`. Other controllers' attachments cannot be ruled out by the activity check.
 
-| 边界 | 职责 | 当前情况 |
-| --- | --- | --- |
-| 登录与本机身份 | 获取账号凭据、本机身份、其他客户端状态 | macOS 复用官方登录；Linux 读取现有私有配置；Windows 待适配 |
-| 本地终端 | 输入输出、原始模式、窗口大小、退出信号 | macOS / Linux 共用 POSIX TTY；Windows 控制台待适配 |
-| 本地进程与 IPC | 后台生命周期、锁、前台客户端通信 | macOS / Linux 使用 Unix socket 与文件锁；Windows 待适配 |
-| UU 协议与目标模型 | 设备 ID、连接、终端帧、会话与所有权 | 面向协议能力，不把远端写死为 PowerShell 或 Linux Shell |
-| 被控端能力 | 接收 UU 终端协议并提供本机 Shell | 由对应官方或兼容被控端提供 |
+Explicit attachment clears old cleanup responsibility after the host acknowledges OPEN. New-terminal recovery skips the current broker's records. Session listings and service checks never trigger recovery. Closing a group persists progress after each member and leaves unresolved entries available for retry.
 
-Linux 文本模式通过 `headless-tools` 特性构建，跳过桌面捕获、输入注入、GTK 和显示服务的 C 引擎。构建器支持本机 macOS / Linux，以及独立目录下的 Linux 交叉构建，不覆盖本机安装。Linux CI 使用真实内核的 Unix socket / PTY、合成登录和模拟 UU 服务，远端实机链路仍需另外验证。
-
-后续增加 Windows 控制端时，需实现并验证其登录、控制台、IPC 和构建适配，再沿用同一组公共命令。当前不是所有平台已可运行的成品。
+Per-device documents use private permissions, interprocess locks, atomic replacement, and file and directory synchronization. Malformed or unknown versions stay on disk for review. Offline inspection requires neither network access nor sign-in. Forgetting a record requires the startup lock and affects only the selected local record.

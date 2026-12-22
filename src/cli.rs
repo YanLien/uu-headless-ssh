@@ -2,40 +2,57 @@
 //! spellings remain accepted only to preserve previously installed scripts.
 use std::path::PathBuf;
 
-pub const HELP: &str = "uu — 通过 UU 连接远端终端 / Remote terminals over UU\n\n\
-  uu exec [TARGET] [OPTIONS] -- PROGRAM [ARGS...]  非交互执行 / Execute without a local TTY\n\
-    --command SCRIPT | --stdin, --shell auto|sh|powershell|pwsh|cmd, --timeout SECONDS, --json\n\
-  uu ls TARGET REMOTE [--json]       查看远端目录 / List remote directory\n\
-  uu put TARGET LOCAL REMOTE         上传单文件 / Upload one file\n\
-  uu rm TARGET REMOTE                删除单个远端文件 / Remove one remote file\n\
-  uu get TARGET REMOTE LOCAL         下载单文件 / Download one file\n\
-    --timeout SECONDS, --json\n\
-  uu login                            本机首次登录 / Sign in on this controller\n\
-  uu devices [--json]                 查看 UU 设备 / Discover UU devices\n\
-  uu targets [--json]                 查看命名目标 / Show configured destinations\n\
-  uu connect [TARGET] [--json]       列出设备选择或直连 / Pick a device or connect directly\n\
-  uu shell [TARGET]                  创建或接回 default/main / Open or resume default/main\n\
-  uu session new [TARGET] NAME        新建会话分组 / Create a session group\n\
-  uu sessions [TARGET] [--json]      列出会话分组 / List session groups\n\
-  uu session close [TARGET] NAME      结束会话及其终端 / Close a session and its terminals\n\
-  uu terminal new SESSION [--name NAME]  在当前设备创建终端 / Use current device\n\
-  uu terminal new TARGET SESSION [NAME]  新建并命名终端 / Create a named terminal\n\
-  uu terminal list [TARGET] SESSION   列出会话中的终端 / List terminals in a session\n\
-  uu terminal attach [TARGET] SESSION NAME_OR_ID  接入指定终端 / Attach by name or ID\n\
-  uu terminal close SESSION NAME_OR_ID   结束当前设备上的终端 / Close one terminal\n\
-  uu terminal close TARGET SESSION NAME_OR_ID... 结束指定终端 / Close terminals\n\
-  uu disconnect [TARGET]             关闭空闲共享连接 / Close an idle shared connection\n\
-  uu cleanup [TARGET]                清理确认归属的临时终端残留 / Recover owned orphaned terminals\n\
-  uu cleanup [TARGET] --list         离线查看清理记录 / Inspect local cleanup records\n\
-  uu cleanup TARGET --forget RECORD  忘记指定本地记录 / Forget a reviewed local record\n\
-  uu status [TARGET] [--json]         本机连接状态 / Inspect local connection\n\
-  uu connections [--json]             全部本机连接 / Inspect all local connections\n\
-  uu check [TARGET]                   检查连接，返回 JSON / Check connection as JSON\n\n\
-TARGET 为配置别名或 UU 设备 ID。交互连接支持 ↑↓、/ 搜索、R 刷新。省略目标优先用当前连接。\n\
-TARGET is an alias or UU device ID. Interactive connect lists devices. Omitted targets prefer the active connection.\n\
-全局选项 / Global options: --config PATH, --help, --version\n\
-Ctrl+] 分离已接入的保留终端 / Detach from an existing persistent terminal.\n\
-旧入口 new/attach/close/list/terminal 保持兼容，操作未分组的终端 / Legacy flat terminal commands remain compatible.";
+pub const HELP: &str = r#"uu — Remote terminals over UU
+
+Usage: uu COMMAND [OPTIONS]
+
+Connect
+  login                              Sign in on this controller
+  devices [--json]                   List devices on your UU account
+  targets [--json]                   List configured aliases
+  connect [TARGET] [--json]          Pick a device or connect directly
+  shell [TARGET]                     Open or resume default/main
+  check [TARGET]                     Check the terminal service (JSON)
+  status [TARGET] [--json]           Inspect a local connection
+  connections [--json]               Inspect all local connections
+  disconnect [TARGET]                Stop an idle connection
+
+Sessions and terminals
+  session new [TARGET] NAME          Create a session group
+  sessions [TARGET] [--json]         List groups and terminal counts
+  session close [TARGET] NAME        Close a group and all its terminals
+  terminal new SESSION [--name NAME] Create a terminal on the current device
+  terminal new TARGET SESSION [NAME] Create a terminal on a specific device
+  terminal list [TARGET] SESSION     List terminals in a group
+  terminal attach [TARGET] SESSION NAME_OR_ID
+  terminal close SESSION NAME_OR_ID
+  terminal close TARGET SESSION NAME_OR_ID...
+
+Run a command
+  exec [TARGET] [OPTIONS] -- PROGRAM [ARGS...]
+  exec [TARGET] [OPTIONS] --command SCRIPT
+  exec [TARGET] [OPTIONS] --stdin
+  Options: --cwd PATH, --shell auto|sh|powershell|pwsh|cmd,
+           --timeout SECONDS, --output-limit BYTES, --json
+
+Files
+  ls TARGET REMOTE                   List a directory
+  put TARGET LOCAL REMOTE            Upload a file
+  get TARGET REMOTE LOCAL            Download a file
+  rm TARGET REMOTE                   Delete a remote file
+  Options: --timeout SECONDS, --json
+
+Recovery
+  cleanup [TARGET]                   Recover abandoned temporary terminals
+  cleanup [TARGET] --list            Inspect local recovery records
+  cleanup TARGET --forget RECORD     Remove one local record
+
+TARGET is a configured alias or a UU device ID. Interactive connect opens
+the device picker. Other commands prefer the current connection, then the
+configured default or sole target. Press Ctrl+] to detach from a terminal.
+
+Global options: --config PATH, --help, --version
+Legacy new, attach, close, list and terminal commands address ungrouped terminals."#;
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -116,18 +133,15 @@ fn group(value: &str) -> Result<String, String> {
             .chars()
             .all(|c| c.is_alphanumeric() || "-_.".contains(c))
     {
-        return Err("会话名称无效 / Invalid session name".into());
+        return Err("Invalid session name".into());
     }
     Ok(value.into())
 }
 
 fn terminal_name(value: &str) -> Result<String, String> {
-    let name = group(value).map_err(|_| "终端名称无效 / Invalid terminal name".to_string())?;
+    let name = group(value).map_err(|_| "Invalid terminal name".to_string())?;
     if name.starts_with('-') || name.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(
-            "终端名称不能是纯数字或以 - 开头 / Terminal names cannot be numeric or start with -"
-                .into(),
-        );
+        return Err("Terminal names cannot be numeric or start with -".into());
     }
     Ok(name)
 }
@@ -214,7 +228,7 @@ fn terminal_id(value: &str) -> Result<u32, String> {
         .parse::<u32>()
         .ok()
         .filter(|id| *id != 0)
-        .ok_or_else(|| "终端 ID 无效 / Invalid terminal ID".into())
+        .ok_or_else(|| "Invalid terminal ID".into())
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -289,33 +303,101 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         ["targets"] => (Action::Targets, None),
         ["shell"] => (Action::Shell, None),
         ["shell", target] => (Action::Shell, Some((*target).into())),
-        ["session","new",name] => (Action::Session(SessionOperation::New(group(name)?)),None),
-        ["session","close",name] => (Action::Session(SessionOperation::Close(group(name)?)),None),
-        ["terminal","list",name] => (Action::Terminal(TerminalOperation::List(group(name)?)),None),
-        ["terminal","attach",session,id] => (Action::Terminal(TerminalOperation::Attach{session:group(session)?,terminal:terminal_selector(id)?}),None),
-        ["terminal","close",session,id] => (Action::Terminal(TerminalOperation::Close{session:group(session)?,terminals:vec![terminal_selector(id)?]}),None),
-        ["session","new",target,name] => (Action::Session(SessionOperation::New(group(name)?)),Some((*target).into())),
-        ["session","list"] => (Action::Sessions,None),
-        ["session","list",target] => (Action::Sessions,Some((*target).into())),
-        ["session","close",target,name] => (Action::Session(SessionOperation::Close(group(name)?)),Some((*target).into())),
-        ["terminal","new",session] => (Action::Terminal(TerminalOperation::New{session:group(session)?,name:None}),None),
-        ["terminal","new",session,"--name",name] => (Action::Terminal(TerminalOperation::New{session:group(session)?,name:Some(terminal_name(name)?)}),None),
-        ["terminal","new",target,session] => (Action::Terminal(TerminalOperation::New{session:group(session)?,name:None}),Some((*target).into())),
-        ["terminal","new",target,session,name] => (Action::Terminal(TerminalOperation::New{session:group(session)?,name:Some(terminal_name(name)?)}),Some((*target).into())),
-        ["terminal","list",target,name] => (Action::Terminal(TerminalOperation::List(group(name)?)),Some((*target).into())),
-        ["terminal","attach",target,name,id] => (Action::Terminal(TerminalOperation::Attach{session:group(name)?,terminal:terminal_selector(id)?}),Some((*target).into())),
-        ["terminal","close",target,name,ids @ ..] if !ids.is_empty() && ids.len()<=128 =>
-            (Action::Terminal(TerminalOperation::Close{session:group(name)?,terminals:ids.iter().map(|id|terminal_selector(id)).collect::<Result<_,_>>()?}),Some((*target).into())),
+        ["session", "new", name] => (Action::Session(SessionOperation::New(group(name)?)), None),
+        ["session", "close", name] => {
+            (Action::Session(SessionOperation::Close(group(name)?)), None)
+        }
+        ["terminal", "list", name] => (
+            Action::Terminal(TerminalOperation::List(group(name)?)),
+            None,
+        ),
+        ["terminal", "attach", session, id] => (
+            Action::Terminal(TerminalOperation::Attach {
+                session: group(session)?,
+                terminal: terminal_selector(id)?,
+            }),
+            None,
+        ),
+        ["terminal", "close", session, id] => (
+            Action::Terminal(TerminalOperation::Close {
+                session: group(session)?,
+                terminals: vec![terminal_selector(id)?],
+            }),
+            None,
+        ),
+        ["session", "new", target, name] => (
+            Action::Session(SessionOperation::New(group(name)?)),
+            Some((*target).into()),
+        ),
+        ["session", "list"] => (Action::Sessions, None),
+        ["session", "list", target] => (Action::Sessions, Some((*target).into())),
+        ["session", "close", target, name] => (
+            Action::Session(SessionOperation::Close(group(name)?)),
+            Some((*target).into()),
+        ),
+        ["terminal", "new", session] => (
+            Action::Terminal(TerminalOperation::New {
+                session: group(session)?,
+                name: None,
+            }),
+            None,
+        ),
+        ["terminal", "new", session, "--name", name] => (
+            Action::Terminal(TerminalOperation::New {
+                session: group(session)?,
+                name: Some(terminal_name(name)?),
+            }),
+            None,
+        ),
+        ["terminal", "new", target, session] => (
+            Action::Terminal(TerminalOperation::New {
+                session: group(session)?,
+                name: None,
+            }),
+            Some((*target).into()),
+        ),
+        ["terminal", "new", target, session, name] => (
+            Action::Terminal(TerminalOperation::New {
+                session: group(session)?,
+                name: Some(terminal_name(name)?),
+            }),
+            Some((*target).into()),
+        ),
+        ["terminal", "list", target, name] => (
+            Action::Terminal(TerminalOperation::List(group(name)?)),
+            Some((*target).into()),
+        ),
+        ["terminal", "attach", target, name, id] => (
+            Action::Terminal(TerminalOperation::Attach {
+                session: group(name)?,
+                terminal: terminal_selector(id)?,
+            }),
+            Some((*target).into()),
+        ),
+        ["terminal", "close", target, name, ids @ ..] if !ids.is_empty() && ids.len() <= 128 => (
+            Action::Terminal(TerminalOperation::Close {
+                session: group(name)?,
+                terminals: ids
+                    .iter()
+                    .map(|id| terminal_selector(id))
+                    .collect::<Result<_, _>>()?,
+            }),
+            Some((*target).into()),
+        ),
         ["new"] => (Action::New, None),
         ["new", target] => (Action::New, Some((*target).to_owned())),
         ["connect"] => (Action::Connect, None),
         ["connect", target] => (Action::Connect, Some((*target).to_owned())),
         ["sessions"] => (Action::Sessions, None),
-        ["list"] | ["terminal", "--list"] => (Action::LegacySessions,None),
+        ["list"] | ["terminal", "--list"] => (Action::LegacySessions, None),
         ["sessions", target] => (Action::Sessions, Some((*target).to_owned())),
         ["attach", target, id] => (Action::Attach(terminal_id(id)?), Some((*target).to_owned())),
         ["close", target, ids @ ..] if !ids.is_empty() && ids.len() <= 128 => (
-            Action::Close(ids.iter().map(|id| terminal_id(id)).collect::<Result<_, _>>()?),
+            Action::Close(
+                ids.iter()
+                    .map(|id| terminal_id(id))
+                    .collect::<Result<_, _>>()?,
+            ),
             Some((*target).to_owned()),
         ),
         ["status"] => (Action::Status, None),
@@ -330,12 +412,18 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             if !ids.is_empty() && ids.len() <= 128 =>
         {
             (
-                Action::Close(ids.iter().map(|id| terminal_id(id)).collect::<Result<_, _>>()?),
+                Action::Close(
+                    ids.iter()
+                        .map(|id| terminal_id(id))
+                        .collect::<Result<_, _>>()?,
+                ),
                 None,
             )
         }
-        ["--check"] => (Action::Check,None),
-        ["ssh", ..]=>return Err("SSH 跳板入口已移除；请用 uu connect TARGET 直连目标设备 / SSH gateway entry removed; connect directly with uu connect TARGET".into()),
+        ["--check"] => (Action::Check, None),
+        ["ssh", ..] => {
+            return Err("SSH gateway entry removed; connect directly with uu connect TARGET".into())
+        }
         _ => return Err(HELP.into()),
     };
     if target
@@ -370,7 +458,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         return Err(HELP.into());
     }
     if action == Action::Login && (config.is_some() || device.is_some() || json) {
-        return Err("登录不使用目标配置或 JSON 输出；可用 UU_HEADLESS_AUTH_CONFIG 指定本机凭据位置 / Login does not use target config or JSON output; select local credential storage with UU_HEADLESS_AUTH_CONFIG".into());
+        return Err("Login does not use target config or JSON output; select local credential storage with UU_HEADLESS_AUTH_CONFIG".into());
     }
     let legacy_terminal = words.first() == Some(&"terminal");
     json |= words.first() == Some(&"list");
@@ -448,7 +536,7 @@ fn parse_file(args: &[String], command_index: usize) -> Result<Options, String> 
         .map_or(Ok(300), |value| value.parse::<u64>())
         .map_err(|_| "Invalid file timeout")?;
     if !(1..=86400).contains(&timeout) {
-        return Err("文件超时无效 / Invalid file timeout".into());
+        return Err("Invalid file timeout".into());
     }
     Ok(Options {
         action: Action::File(FileOptions {
@@ -553,16 +641,16 @@ fn parse_exec(args: &[String], command_index: usize) -> Result<Options, String> 
     }
     let shell = shell.unwrap_or_else(|| "auto".into());
     if !["auto", "sh", "powershell", "pwsh", "cmd"].contains(&shell.as_str()) {
-        return Err("执行 Shell 类型无效 / Invalid execution shell".into());
+        return Err("Invalid execution shell".into());
     }
     let timeout = timeout
         .map_or(Ok(60), |value| value.parse::<u64>())
-        .map_err(|_| "执行超时无效 / Invalid execution timeout")?;
+        .map_err(|_| "Invalid execution timeout")?;
     let output_limit = limit
         .map_or(Ok(1024 * 1024), |value| value.parse::<usize>())
-        .map_err(|_| "输出上限无效 / Invalid output limit")?;
+        .map_err(|_| "Invalid output limit")?;
     if !(1..=86400).contains(&timeout) || !(1024..=16 * 1024 * 1024).contains(&output_limit) {
-        return Err("超时或输出上限超出范围 / Timeout or output limit is out of range".into());
+        return Err("Timeout or output limit is out of range".into());
     }
     let input = input.unwrap_or(ExecInput::Stdin);
     let bytes = match &input {
@@ -571,9 +659,7 @@ fn parse_exec(args: &[String], command_index: usize) -> Result<Options, String> 
         ExecInput::Argv(values) => values.iter().map(String::len).sum(),
     };
     if bytes > 16384 {
-        return Err(
-            "参数中的脚本过大，请使用 --stdin / Script arguments are too large; use --stdin".into(),
-        );
+        return Err("Script arguments are too large; use --stdin".into());
     }
     options.action = Action::Exec(ExecOptions {
         input,

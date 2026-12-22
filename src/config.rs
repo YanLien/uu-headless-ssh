@@ -50,17 +50,17 @@ impl Config {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default())
             }
-            Err(_) => return Err("无法读取连接配置 / Cannot read connection configuration".into()),
+            Err(_) => return Err("Cannot read connection configuration".into()),
         };
         let mut bytes = Vec::new();
         file.take(65537)
             .read_to_end(&mut bytes)
             .map_err(|_| "Cannot read connection configuration")?;
         if bytes.len() > 65536 {
-            return Err("连接配置过大 / Connection configuration exceeds limit".into());
+            return Err("Connection configuration exceeds limit".into());
         }
-        let value = serde_json::from_slice(&bytes)
-            .map_err(|_| "连接配置格式无效 / Invalid connection configuration")?;
+        let value =
+            serde_json::from_slice(&bytes).map_err(|_| "Invalid connection configuration")?;
         Self::parse(value)
     }
 
@@ -71,20 +71,18 @@ impl Config {
                     .values()
                     .any(|target| target.get("via").is_some() || target.get("ssh").is_some())
             }) {
-                return Err("仅支持直接 UU 目标，请移除 via/ssh 并填写该设备自己的 device_id / Only direct UU targets are supported; replace via/ssh with that device's own device_id".into());
+                return Err("Only direct UU targets are supported; replace via/ssh with that device's own device_id".into());
             }
-            let config: Self = serde_json::from_value(value)
-                .map_err(|_| "目标配置格式无效 / Invalid target configuration")?;
+            let config: Self =
+                serde_json::from_value(value).map_err(|_| "Invalid target configuration")?;
             if config.version != 2 {
-                return Err(
-                    "连接配置版本不支持 / Unsupported connection configuration version".into(),
-                );
+                return Err("Unsupported connection configuration version".into());
             }
             config
         } else {
             let device = value["uu_device_id"]
                 .as_str()
-                .ok_or("缺少 targets 配置 / Missing target configuration")?;
+                .ok_or("Missing target configuration")?;
             // Keep the historical alias for scripts using the old flat format.
             Self {
                 version: 2,
@@ -110,7 +108,7 @@ impl Config {
             .as_ref()
             .is_some_and(|name| !self.targets.contains_key(name))
         {
-            return Err("默认目标未配置 / Default target is not configured".into());
+            return Err("Default target is not configured".into());
         }
         for (name, target) in &self.targets {
             if name.is_empty()
@@ -120,13 +118,10 @@ impl Config {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
             {
-                return Err("目标别名无效 / Invalid target alias".into());
+                return Err("Invalid target alias".into());
             }
             if !valid_device(&target.device_id) {
-                return Err(
-                    "目标需要自己的有效 UU 设备 ID / A target requires its own valid UU device ID"
-                        .into(),
-                );
+                return Err("A target requires its own valid UU device ID".into());
             }
         }
         Ok(())
@@ -135,12 +130,10 @@ impl Config {
     pub fn resolve(&self, name: Option<&str>) -> Result<Connection, String> {
         let Some(name) = name.or(self.default.as_deref()) else {
             if self.targets.is_empty() {
-                return Err("用 uu devices 查看设备 ID，再指定目标 / Run uu devices and specify a device ID".into());
+                return Err("Run uu devices and specify a device ID".into());
             }
             let choices = self.targets.keys().cloned().collect::<Vec<_>>().join(", ");
-            return Err(format!(
-                "请指定目标或配置 default / Specify a target or configure default ({choices})"
-            ));
+            return Err(format!("Specify a target or configure default ({choices})"));
         };
         if let Some(target) = self.targets.get(name) {
             return Ok(Connection {
@@ -154,7 +147,10 @@ impl Config {
                 device: name.into(),
             });
         }
-        Err("未找到目标；用 uu devices 查询该设备自己的 UU ID，或用 uu targets 查看别名 / Unknown target; find its own UU ID with uu devices or inspect aliases with uu targets".into())
+        Err(
+            "Unknown target; find its own UU ID with uu devices or inspect aliases with uu targets"
+                .into(),
+        )
     }
 
     /// Only an explicitly held connection can override the configured default.
@@ -175,19 +171,17 @@ impl Config {
                     )
                 )
             }) {
-                return Err("当前连接状态不明确，请指定目标 / Cannot confirm current connection; specify a target".into());
+                return Err("Cannot confirm current connection; specify a target".into());
             }
             return Ok(None);
         };
         if pinned.next().is_some() {
-            return Err(
-                "多个活动连接，请指定目标 / Specify a device for multiple connections".into(),
-            );
+            return Err("Specify a device for multiple connections".into());
         }
         let id = row["device_id"]
             .as_str()
             .filter(|id| valid_device(id))
-            .ok_or("无法确认当前设备 / Cannot identify current device")?;
+            .ok_or("Cannot identify current device")?;
         let alias = self
             .targets
             .iter()

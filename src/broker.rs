@@ -25,21 +25,20 @@ fn receive(connection: &mut impl Read) -> Result<Value, String> {
     let mut size = [0; 4];
     connection
         .read_exact(&mut size)
-        .map_err(|_| "共享连接已结束 / Shared UU connection ended")?;
+        .map_err(|_| "Shared UU connection ended")?;
     let length = u32::from_be_bytes(size) as usize;
     if length > MAX_FRAME {
-        return Err("本地响应过大 / Local response exceeds frame limit".into());
+        return Err("Local response exceeds frame limit".into());
     }
     let mut bytes = vec![0; length];
     connection
         .read_exact(&mut bytes)
-        .map_err(|_| "本地响应不完整 / Truncated local response")?;
-    serde_json::from_slice(&bytes).map_err(|_| "本地响应格式无效 / Invalid local response".into())
+        .map_err(|_| "Truncated local response")?;
+    serde_json::from_slice(&bytes).map_err(|_| "Invalid local response".into())
 }
 
 pub(crate) fn request(path: &Path, message: &Value, timeout: Duration) -> Result<Value, String> {
-    let mut socket = UnixStream::connect(path)
-        .map_err(|_| "无法连接共享后台 / Cannot reach shared UU connection")?;
+    let mut socket = UnixStream::connect(path).map_err(|_| "Cannot reach shared UU connection")?;
     socket
         .set_read_timeout(Some(timeout))
         .map_err(|_| "Cannot set IPC timeout")?;
@@ -53,7 +52,7 @@ pub(crate) fn request(path: &Path, message: &Value, timeout: Duration) -> Result
     socket
         .write_all(&(bytes.len() as u32).to_be_bytes())
         .and_then(|_| socket.write_all(&bytes))
-        .map_err(|_| "本地请求发送失败 / Cannot send local request")?;
+        .map_err(|_| "Cannot send local request")?;
     let reply = receive(&mut socket)?;
     if let Some(error) = reply.get("Failure").and_then(Value::as_str) {
         return Err(error.to_owned());
@@ -64,7 +63,7 @@ pub(crate) fn request(path: &Path, message: &Value, timeout: Duration) -> Result
 fn available(path: &Path) -> Result<bool, String> {
     match request(path, &json!("Ping"), Duration::from_millis(300)) {
         Ok(reply) if reply == json!({"Pong": 1}) => Ok(true),
-        Ok(_) => Err("后台版本不兼容，请关闭本地终端并等待 10 秒 / Incompatible broker; close local clients and wait 10 seconds".into()),
+        Ok(_) => Err("Incompatible broker; close local clients and wait 10 seconds".into()),
         Err(_) => Ok(false),
     }
 }
@@ -73,7 +72,7 @@ fn private_directory(path: &Path) -> Result<(), String> {
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => return Err("无法创建后台目录 / Cannot create shared terminal directory".into()),
+        Err(_) => return Err("Cannot create shared terminal directory".into()),
     }
     let metadata =
         std::fs::symlink_metadata(path).map_err(|_| "Cannot inspect shared terminal directory")?;
@@ -81,7 +80,7 @@ fn private_directory(path: &Path) -> Result<(), String> {
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o077 != 0
     {
-        return Err("后台目录权限不安全 / Shared terminal directory is not private".into());
+        return Err("Shared terminal directory is not private".into());
     }
     Ok(())
 }
@@ -116,7 +115,7 @@ fn private_lock(path: &Path) -> Result<File, String> {
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o077 != 0
     {
-        return Err("后台锁权限不安全 / Shared terminal lock is not private".into());
+        return Err("Shared terminal lock is not private".into());
     }
     Ok(file)
 }
@@ -127,7 +126,9 @@ fn connection_lock(socket: &Path) -> Result<File, String> {
     let directory = socket.parent().ok_or("Missing connection directory")?;
     let lock = private_lock(&directory.join("connection.lock"))?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("另一台设备正在使用 UU 连接；请先结束其本地终端 / Another device is using the UU connection; close its local clients first".into());
+        return Err(
+            "Another device is using the UU connection; close its local clients first".into(),
+        );
     }
     // Old brokers predate the account-wide lock. Detect a live owned socket
     // before starting a new identity, preserving those already-running sessions.
@@ -144,7 +145,7 @@ fn connection_lock(socket: &Path) -> Result<File, String> {
             && path.extension().is_some_and(|value| value == "sock")
             && available(&path)?
         {
-            return Err("另一台设备的共享后台仍在线 / Another device's shared UU connection is still active".into());
+            return Err("Another device's shared UU connection is still active".into());
         }
     }
     Ok(lock)
@@ -181,7 +182,7 @@ fn spawn(root: &Path, device: &str, socket: &Path, lock: &File) -> Result<Child,
     }
     command
         .spawn()
-        .map_err(|_| "无法启动共享后台 / Cannot start shared UU connection".into())
+        .map_err(|_| "Cannot start shared UU connection".into())
 }
 
 pub(crate) fn ensure(root: &Path, device: &str) -> Result<PathBuf, String> {
@@ -199,7 +200,7 @@ pub(crate) fn require_feature(socket: &Path, feature: &str) -> Result<(), String
     if response.is_ok_and(|value| value["Capabilities"][feature] == true) {
         Ok(())
     } else {
-        Err("现有后台不支持此功能；请结束本地任务并断开空闲连接后重试 / The existing broker lacks this feature; finish local tasks and disconnect its idle connection before retrying".into())
+        Err("The existing broker lacks this feature; finish local tasks and disconnect its idle connection before retrying".into())
     }
 }
 
@@ -277,7 +278,7 @@ fn inspect_directory(directory: &Path) -> Result<bool, String> {
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o077 != 0
     {
-        return Err("连接目录权限不安全 / Connection directory is not private".into());
+        return Err("Connection directory is not private".into());
     }
     Ok(true)
 }
@@ -357,7 +358,7 @@ pub(crate) fn without_connection<T>(
     let (_, lock_path) = runtime_paths(device)?;
     let lock = private_lock(&lock_path)?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("连接仍在运行，请先退出终端并断开连接 / Connection is running; close local terminals and disconnect first".into());
+        return Err("Connection is running; close local terminals and disconnect first".into());
     }
     operation()
 }
@@ -370,22 +371,21 @@ pub(crate) fn disconnect(device: &str) -> Result<Value, String> {
     let acquired = || unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
     if !available(&socket)? {
         if !acquired() {
-            return Err(
-                "连接正在启动或关闭，请稍后重试 / Connection is starting or closing; retry shortly"
-                    .into(),
-            );
+            return Err("Connection is starting or closing; retry shortly".into());
         }
         return Ok(json!({"disconnected":true,"already_stopped":true,"cleanup_confirmed":null}));
     }
     let reply = request(&socket, &json!("Disconnect"), Duration::from_secs(15))?;
-    let response=reply.get("Disconnected").filter(|value|value["cleanup_confirmed"].is_boolean()&&value["pending_sessions"].is_array())
-        .ok_or("后台不支持主动断开；关闭本地终端后等待自动退出 / Broker cannot disconnect explicitly; close local clients and wait for idle exit")?;
+    let response = reply
+        .get("Disconnected")
+        .filter(|value| {
+            value["cleanup_confirmed"].is_boolean() && value["pending_sessions"].is_array()
+        })
+        .ok_or("Broker cannot disconnect explicitly; close local clients and wait for idle exit")?;
     let deadline = Instant::now() + Duration::from_secs(12);
     while !acquired() {
         if Instant::now() >= deadline {
-            return Err(
-                "等待共享连接退出超时 / Timed out waiting for shared connection exit".into(),
-            );
+            return Err("Timed out waiting for shared connection exit".into());
         }
         std::thread::sleep(Duration::from_millis(30));
     }
@@ -418,10 +418,10 @@ fn ensure_with(
             error.kind(),
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
         ) {
-            return Err("无法锁定共享后台 / Cannot lock shared UU connection".into());
+            return Err("Cannot lock shared UU connection".into());
         }
         if Instant::now() >= deadline {
-            return Err("等待共享后台超时 / Timed out waiting for shared UU connection".into());
+            return Err("Timed out waiting for shared UU connection".into());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -465,7 +465,7 @@ fn wait_for_startup(socket: &Path, deadline: Instant, child: Child) -> Result<()
             return Err(String::from_utf8_lossy(&errors)
                 .lines()
                 .last()
-                .unwrap_or("共享后台启动失败 / Shared UU connection startup failed")
+                .unwrap_or("Shared UU connection startup failed")
                 .to_owned());
         }
         if Instant::now() >= deadline {
@@ -480,7 +480,7 @@ fn wait_for_startup(socket: &Path, deadline: Instant, child: Child) -> Result<()
             }
             let _ = child.child().kill();
             let _ = child.child().wait();
-            return Err("启动共享后台超时 / Timed out starting shared UU connection".into());
+            return Err("Timed out starting shared UU connection".into());
         }
         std::thread::sleep(Duration::from_millis(50));
     }

@@ -1,14 +1,24 @@
-# 功能补全进度
+# Implementation status and validation history
 
-当前连接模型为本机 → UU → 目标设备。每项完成代码、必要验证和文档后提交；历史 SSH 测试仅作为历史证据，不代表 Linux UU 直连已验证。
+The controller connects to each target through UU using that device’s own UU ID. Earlier SSH tests provide historical context only. Direct Linux target testing still requires an online Linux host running the UU remote service.
 
-| 顺序 | 工作 | 当前状态 |
-| --- | --- | --- |
-| 1 | 非交互执行：输入、超时、退出码、取消与清理 | 已实现；Windows 非交互执行、超时和取消清理通过实机检查；Linux UU 直连仍待目标上线 |
-| 2 | 上传下载，复用连接与传输取消 | 直接 UU 目标已实现：Windows 二进制往返、覆盖保护、上传取消确认、单文件删除与通道复用实测通过；连接只接受目标自身的 UU ID |
-| 3 | 连接状态、客户端及失败诊断 | 已实现：状态快照、能力检查、被动查询不续命；Windows 实测通过 |
-| 4 | 同目标 Windows 多会话并发、不同目标并发、跨控制端接回的归属同步 | Windows 终端帧地址 0 的多会话分流尚未适配；账号当前仅有 Windows 目标，Linux 尚未提供在线 UU 被控服务，保持竞争连接保护 |
-| 5 | Linux 首次登录与实机验证、Windows 控制端 | Linux 原生程序已部署并通过实机 30 项 CLI 回归，首次登录入口已实现；控制端安装与登录不提供被控服务，Linux 直接目标仍待上线。Windows 控制端仍待适配 |
-| 6 | 长时间连接、网络中断、休眠与登录过期验证 | 30 分钟 / 445 次查询通过、0 次自然断连；自有后台暂停 65 秒后的信令断开、残留恢复和新终端可用性通过。真实整机休眠 / 全网中断 / 实际登录过期未验证 |
+| Area | Status |
+| --- | --- |
+| Noninteractive execution | Input, timeouts, exit codes, cancellation, and cleanup are implemented. Windows checks covered execution, timeouts, and cancellation cleanup. |
+| File transfer | Windows checks covered binary round trips, overwrite protection, upload cancellation acknowledgments, single-file deletion, and channel reuse. |
+| Diagnostics | Windows checks covered connection snapshots, client status, and capability checks. Passive queries leave the idle deadline unchanged. |
+| Concurrency | Named Windows terminals passed the checks below. Routing simultaneous Windows sessions with frame address zero remains open. Testing across devices and reconciling ownership across controllers also remain open. Competing connections are guarded. |
+| Controllers | The native Linux controller supports first login and passed 30 CLI checks on hardware. Installing the controller alone does not enable incoming UU connections. Windows controller support is pending. |
+| Resilience | A 30-minute run completed 445 queries without an unexpected disconnect. Pausing the test broker for 65 seconds interrupted signaling. Recovery and opening a fresh terminal succeeded. Whole-machine sleep, a real network outage, and login expiry remain untested. |
 
-全程使用命令行和文本协议，不操作屏幕。测试只处理本次创建且确认归属的资源，保留现有 UU 服务与其他任务。更新后自动重启不在本次范围内。
+## Validation history
+
+- **2026-11-14** — Windows and SSH checks used a connection path that has since been retired.
+- **2026-12-05** — Checks covered device metadata, Windows command cleanup after broker termination, and explicit PTY reattachment. The direct connection suites passed 23 launcher, 32 CLI, and 251 backend tests.
+- **2026-12-06** — The macOS controller passed 20 [terminal multiplexing checks](docs/terminal-multiplexing.md#validation) against Windows.
+- **2026-12-22** — Across three interruptions of the test broker, the Windows shell retained its PID and state. SHA-256 checks matched for mixed UTF-8 payloads of 2,176, 17,408, and 69,632 bytes. The largest took about 14 seconds. These checks simulated interruptions locally. The regression suites passed 321 backend, 33 launcher, and 48 CLI tests.
+- **English interface** — With `UU_LANG=zh`, 321 backend, 33 launcher, and 49 installed CLI tests passed. One launcher subprocess fixture was intentionally skipped.
+
+## Test boundaries
+
+Use the CLI and text protocols without controlling the screen. Clean up only verified resources created by the test. Preserve existing UU services and unrelated tasks. Automatic restart after an update is outside this test plan.

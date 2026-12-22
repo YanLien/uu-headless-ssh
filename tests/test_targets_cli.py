@@ -85,6 +85,23 @@ class Endpoint:
 
 @unittest.skipUnless(FRONTEND.is_file(), "Build the native client first")
 class TargetCliTests(unittest.TestCase):
+    def test_english_help_and_diagnostics_under_chinese_locale(self):
+        """Application messages stay in English even when the host requests Chinese."""
+        env = dict(os.environ, UU_LANG="zh", LANG="zh_CN.UTF-8", LC_ALL="zh_CN.UTF-8")
+        for command, expected in [
+            ([FRONTEND, "--help"], "Remote terminals over UU"),
+            ([FRONTEND, "exec", "--shell", "invalid"], "Invalid execution shell"),
+            ([FRONTEND, "check", "missing", "--config", "/dev/null"], "Invalid connection configuration"),
+            ([FRONTEND.with_name("uuremote-viewer"), "terminal-exec-local", "unused"],
+             "Execution request is missing"),
+        ]:
+            env.pop("UU_EXEC_REQUEST", None)
+            with self.subTest(command=command):
+                result = subprocess.run(command, env=env, capture_output=True, timeout=5)
+                text = (result.stdout + result.stderr).decode()
+                self.assertIn(expected, text)
+                self.assertNotRegex(text, r"[\u3400-\u9fff]")
+
     def run_cli(self, *arguments):
         return subprocess.run([str(FRONTEND), *arguments], capture_output=True, text=True, timeout=8)
 

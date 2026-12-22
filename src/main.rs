@@ -104,7 +104,7 @@ fn group_request(socket: &Path, request: Value) -> Result<Value, String> {
     broker::request(socket, &json!({"Group":request}), Duration::from_secs(100))?
         .get("GroupResult")
         .cloned()
-        .ok_or_else(|| "后台未确认分组操作 / Group operation was not acknowledged".into())
+        .ok_or_else(|| "Group operation was not acknowledged".into())
 }
 
 fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> {
@@ -119,7 +119,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
             return Ok(());
         }
         if unsafe { libc::isatty(0) } != 1 || unsafe { libc::isatty(1) } != 1 {
-            return Err("请在自己的交互终端运行 uu login，登录码不可写入日志 / Run uu login in your own interactive terminal; login codes must not be captured in logs".into());
+            return Err("Run uu login in your own interactive terminal; login codes must not be captured in logs".into());
         }
         let lock = broker::login_lock()?;
         platform::ensure_connection_available()?;
@@ -135,7 +135,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
             });
         }
         let _ = command.exec();
-        return Err("无法启动登录 / Cannot start sign-in".into());
+        return Err("Cannot start sign-in".into());
     }
     if options.action == Action::Connections {
         println!("{}", broker::connections()?);
@@ -166,7 +166,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
         && unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
     let interactive_shell = options.action == Action::Shell;
     if interactive_shell && unsafe { libc::isatty(0) != 1 || libc::isatty(1) != 1 } {
-        return Err("uu shell 需要交互终端 / uu shell requires a TTY".into());
+        return Err("uu shell requires a TTY".into());
     }
     let route = if interactive_connect {
         let Some(selected) = catalog::choose_device(root, &config)? else {
@@ -193,7 +193,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
     if matches!(&options.action,Action::Exec(exec) if exec.input==ExecInput::Stdin)
         && unsafe { libc::isatty(0) } == 1
     {
-        return Err("请通过 --command、-- PROGRAM 或管道提供执行内容 / Provide --command, -- PROGRAM or a piped script".into());
+        return Err("Provide --command, -- PROGRAM or a piped script".into());
     }
     if let Action::Cleanup(mode @ (CleanupMode::List | CleanupMode::Forget(_))) = &options.action {
         let mut command = Command::new(root.join("bin/uuremote-viewer"));
@@ -210,7 +210,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
         }
         let mut inspect = || {
             crate::process::json_output(&mut command, Duration::from_secs(8))
-            .map_err(|_| "清理记录操作失败，请检查目录权限、记录格式及记录 ID / Cleanup record operation failed; check permissions, record format and record ID".into())
+            .map_err(|_| "Cleanup record operation failed; check permissions, record format and record ID".into())
         };
         let report = if matches!(mode, CleanupMode::Forget(_)) {
             broker::without_connection(&route.device, inspect)?
@@ -233,7 +233,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
         println!("{report}");
         if report["cleanup_confirmed"] == false {
             return Err(format!(
-                "会话清理未获确认 / Session cleanup unconfirmed: {}",
+                "Session cleanup unconfirmed: {}",
                 report["pending_sessions"]
             ));
         }
@@ -241,7 +241,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
     }
     let executable = root.join("bin/uuremote-viewer");
     if !executable.is_file() {
-        return Err("请先构建 / Build first: python3 scripts/build.py".into());
+        return Err("Build first: python3 scripts/build.py".into());
     }
     let file_request = if let Action::File(file) = &options.action {
         let local_path = |value: &str, upload: bool| -> Result<PathBuf, String> {
@@ -251,20 +251,20 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
             if upload {
                 let path = path
                     .canonicalize()
-                    .map_err(|_| "上传文件不存在 / Upload file does not exist")?;
+                    .map_err(|_| "Upload file does not exist")?;
                 if !path.is_file() {
-                    return Err("上传需要普通文件 / Upload requires a regular file".into());
+                    return Err("Upload requires a regular file".into());
                 }
                 Ok(path)
             } else {
                 if std::fs::symlink_metadata(&path).is_ok() {
-                    return Err("下载目标已存在 / Download destination already exists".into());
+                    return Err("Download destination already exists".into());
                 }
                 let parent = path
                     .parent()
                     .ok_or("Missing download directory")?
                     .canonicalize()
-                    .map_err(|_| "下载目录不存在 / Download directory does not exist")?;
+                    .map_err(|_| "Download directory does not exist")?;
                 if !parent.is_dir() {
                     return Err("Invalid download directory".into());
                 }
@@ -338,10 +338,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
             let payload =
                 serde_json::to_string(&request).map_err(|_| "Cannot encode execution request")?;
             if payload.len() > 120000 {
-                return Err(
-                    "执行请求过大，请使用 --stdin / Execution request is too large; use --stdin"
-                        .into(),
-                );
+                return Err("Execution request is too large; use --stdin".into());
             }
             command
                 .arg("terminal-exec-local")
@@ -354,7 +351,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
                 .as_u64()
                 .and_then(|id| u32::try_from(id).ok())
                 .filter(|id| *id != 0)
-                .ok_or("新建终端未获确认 / Terminal creation was not acknowledged")?;
+                .ok_or("Terminal creation was not acknowledged")?;
             if options.json {
                 println!(
                     "{}",
@@ -368,7 +365,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
         Action::Connect => {
             let reply = broker::request(&socket, &json!("Connect"), Duration::from_secs(5))?;
             if reply != json!("Connected") {
-                return Err("连接未获确认 / Connection was not acknowledged".into());
+                return Err("Connection was not acknowledged".into());
             }
             println!(
                 "{}",
@@ -418,10 +415,10 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
                     .as_u64()
                     .and_then(|id| u32::try_from(id).ok())
                     .filter(|id| *id != 0)
-                    .ok_or("新建终端未获确认 / Terminal creation was not acknowledged")?;
+                    .ok_or("Terminal creation was not acknowledged")?;
                 if let Some(expected) = &name {
                     if reply["name"].as_str() != Some(expected) {
-                        return Err("终端名称未获确认 / Terminal name was not acknowledged".into());
+                        return Err("Terminal name was not acknowledged".into());
                     }
                 }
                 if options.json {
@@ -434,7 +431,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
                     let numeric = id.to_string();
                     let selector = label.unwrap_or(&numeric);
                     let summary = format!(
-                        "终端 / Terminal: {}   ID: {id}   Session: {session}",
+                        "Terminal: {}   ID: {id}   Session: {session}",
                         label.unwrap_or("--")
                     );
                     let arguments = ["uu", "terminal", "attach", &route.name, &session, selector];
@@ -504,7 +501,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
         Action::Close(ids) => {
             let reply = broker::request(&socket, &json!({"Kill":ids}), Duration::from_secs(40))?;
             if reply.get("Killed") != Some(&json!(ids)) {
-                return Err("结束终端未获确认 / Terminal termination was not acknowledged".into());
+                return Err("Terminal termination was not acknowledged".into());
             }
             for id in ids {
                 println!("{}", json!({"killed":id}));
@@ -517,11 +514,11 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
                 .get("Recovery")
                 .cloned()
                 .filter(|value| value["cleanup_confirmed"].is_boolean())
-                .ok_or("后台不支持恢复清理 / Broker does not support cleanup recovery")?;
+                .ok_or("Broker does not support cleanup recovery")?;
             report["target"] = json!(route.name);
             println!("{report}");
             if report["cleanup_confirmed"] != true {
-                return Err("仍有待核对的清理记录，请查看 pending / Cleanup records still require review; inspect pending".into());
+                return Err("Cleanup records still require review; inspect pending".into());
             }
             return Ok(());
         }
@@ -558,7 +555,7 @@ fn run(root: &Path, config_path: &Path, options: Options) -> Result<(), String> 
     // The foreground TTY survives exec. The launcher
     // adds no resident process or extra PTY between the user and the Rust client.
     let _ = command.exec();
-    Err("无法启动终端客户端 / Cannot start terminal client".into())
+    Err("Cannot start terminal client".into())
 }
 
 fn main() {

@@ -30,7 +30,7 @@ pub fn supported() -> Result<(), String> {
     if cfg!(any(target_os = "macos", target_os = "linux")) {
         Ok(())
     } else {
-        Err("该控制端平台尚未实现 / This controller platform is not implemented yet".into())
+        Err("This controller platform is not implemented yet".into())
     }
 }
 
@@ -61,7 +61,7 @@ pub fn state_directory() -> Result<PathBuf, String> {
             .join(".local/state/uu-headless")
     };
     if !path.is_absolute() {
-        return Err("状态目录必须使用绝对路径 / State directory must be absolute".into());
+        return Err("State directory must be absolute".into());
     }
     Ok(path)
 }
@@ -81,7 +81,7 @@ pub fn first_login_command(root: &Path) -> Result<Command, String> {
         .map(PathBuf::from)
         .map_or_else(linux_login_path, Ok)?;
     if !path.is_absolute() {
-        return Err("登录文件需要绝对路径 / Login file requires an absolute path".into());
+        return Err("Login file requires an absolute path".into());
     }
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) => {
@@ -90,11 +90,13 @@ pub fn first_login_command(root: &Path) -> Result<Command, String> {
                 || metadata.uid() != unsafe { libc::geteuid() }
                 || metadata.mode() & 0o077 != 0
             {
-                return Err("登录文件必须是当前用户的私有普通文件 / Login file must be a private regular file owned by the current user".into());
+                return Err(
+                    "Login file must be a private regular file owned by the current user".into(),
+                );
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err("无法检查登录文件 / Cannot inspect login file".into()),
+        Err(_) => return Err("Cannot inspect login file".into()),
     }
     let mut command = Command::new(root.join("bin/uuremote-viewer"));
     for key in AUTH_ENV {
@@ -121,9 +123,7 @@ impl Login {
         if cfg!(target_os = "macos") {
             let path = root.join("bin/uu-headless-login");
             if !path.is_file() {
-                return Err(
-                    "请构建 macOS 登录辅助程序 / Build the macOS login helper first".into(),
-                );
+                return Err("Build the macOS login helper first".into());
             }
             Ok(Self::MacHelper(path))
         } else {
@@ -140,7 +140,7 @@ impl Login {
             // Nonblocking open lets us reject a FIFO before waiting for a writer.
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)
-            .map_err(|_| "无法读取本机 UU 登录文件 / Cannot read the local UU login file")?;
+            .map_err(|_| "Cannot read the local UU login file")?;
         let metadata = file
             .metadata()
             .map_err(|_| "Cannot inspect local UU login file")?;
@@ -148,7 +148,9 @@ impl Login {
             || metadata.uid() != unsafe { libc::geteuid() }
             || metadata.mode() & 0o077 != 0
         {
-            return Err("UU 登录文件必须属于当前用户且权限为 600 / UU login file must be private and owned by the current user (mode 600)".into());
+            return Err(
+                "UU login file must be private and owned by the current user (mode 600)".into(),
+            );
         }
         validate_login(file)?;
         Ok(Self::PrivateFile(path))
@@ -187,17 +189,14 @@ fn validate_login(file: File) -> Result<(), String> {
     if bytes.len() > 65536 {
         return Err("Local UU login file exceeds limit".into());
     }
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "UU 登录文件格式无效 / Invalid local UU login file")?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid local UU login file")?;
     for key in ["user_id", "device_id", "client_id", "token", "csrf"] {
         if !value
             .get(key)
             .and_then(Value::as_str)
             .is_some_and(|value| !value.is_empty())
         {
-            return Err(format!(
-                "UU 登录文件缺少字段 / Local UU login file is missing field: {key}"
-            ));
+            return Err(format!("Local UU login file is missing field: {key}"));
         }
     }
     // system_id is allowed to be absent/empty, matching the macOS login reader.
@@ -216,13 +215,13 @@ pub fn ensure_connection_available() -> Result<(), String> {
         let mut command = Command::new("/Applications/UURemote.app/Contents/Helpers/uuyc-cli");
         command.args(["device", "status", "--json"]);
         let response = crate::process::json_output(&mut command, std::time::Duration::from_secs(8))
-            .map_err(|_| "无法查询官方 UU 状态，请确认 UU 主程序已在后台运行；仅守护进程运行不足以完成检查 / Cannot query official UU state; ensure the main application is running in the background, not only its daemon".to_owned())?;
+            .map_err(|_| "Cannot query official UU state; ensure the main application is running in the background, not only its daemon".to_owned())?;
         if response["success"] != true {
             return Err("Cannot confirm official UU connection state".into());
         }
         match response["data"]["hasActiveConnections"].as_bool() {
             Some(false)=>Ok(()),
-            Some(true)=>Err("官方 UU 正在远控，未启动独立连接 / Official UU has an active remote connection; a separate connection was not started".into()),
+            Some(true)=>Err("Official UU has an active remote connection; a separate connection was not started".into()),
             None=>Err("Cannot confirm official UU connection state".into()),
         }
     }
@@ -254,7 +253,9 @@ pub fn ensure_connection_available() -> Result<(), String> {
             };
             // Both native process names fit Linux comm's 15-byte limit.
             if matches!(name.trim(), "uuremote-server" | "uuremote-viewer") {
-                return Err("另一个 UU 主机或控制端正在运行，请先结束其连接 / Another UU host or viewer is running; close that connection first".into());
+                return Err(
+                    "Another UU host or viewer is running; close that connection first".into(),
+                );
             }
         }
         Ok(())

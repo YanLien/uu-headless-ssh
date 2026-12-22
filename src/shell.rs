@@ -31,7 +31,7 @@ fn identity(socket: &Path, requested: Option<(&str, &str)>) -> Result<Value, Str
         return Ok(identity.clone());
     };
     let sessions = group_request(socket, json!({"operation":"session_list"}))?;
-    let group_id = &find(&sessions, group)?.ok_or("找不到会话 / Session not found")?["id"];
+    let group_id = &find(&sessions, group)?.ok_or("Session not found")?["id"];
     let rows = group_request(socket, json!({"operation":"terminal_list","name":group}))?;
     let member = if let Ok(id) = selector.parse::<u32>() {
         rows.as_array()
@@ -42,7 +42,7 @@ fn identity(socket: &Path, requested: Option<(&str, &str)>) -> Result<Value, Str
         find(&rows, selector)?
     }
     .filter(|row| row["state"] != "exited")
-    .ok_or("终端已结束或不存在 / Terminal ended or missing")?;
+    .ok_or("Terminal ended or missing")?;
     let id = member["terminal_id"]
         .as_u64()
         .filter(|id| *id > 0 && *id <= u32::MAX.into())
@@ -52,7 +52,7 @@ fn identity(socket: &Path, requested: Option<(&str, &str)>) -> Result<Value, Str
         .filter(|n| *n > 0)
         .ok_or("Missing terminal timestamp")?;
     if !group_id.is_string() {
-        return Err("终端身份已变化 / Terminal identity changed".into());
+        return Err("Terminal identity changed".into());
     }
     Ok(json!({"group_id":group_id,"terminal_id":id,"created_at_ms":stamp}))
 }
@@ -82,7 +82,7 @@ pub fn open(
     let expected = identity(socket, requested)?;
     let group = requested.map_or("default", |(name, _)| name);
     let id = expected["terminal_id"].to_string();
-    eprintln!("{} / {group} / {id}    Ctrl+] 分离", route.name);
+    eprintln!("{} / {group} / {id}    Ctrl+] to detach", route.name);
     let mut retries = 0;
     loop {
         let started = std::time::Instant::now();
@@ -97,7 +97,7 @@ pub fn open(
             return if status.success() {
                 Ok(())
             } else {
-                Err("终端接入已结束 / Terminal attachment ended".into())
+                Err("Terminal attachment ended".into())
             };
         }
         if started.elapsed() >= Duration::from_secs(30) {
@@ -106,11 +106,11 @@ pub fn open(
         loop {
             if retries >= 3 {
                 return Err(format!(
-                    "连接中断，请重新接入 / Reattach with uu terminal attach {} {group} {id}",
+                    "Reattach with uu terminal attach {} {group} {id}",
                     route.device
                 ));
             }
-            eprintln!("正在重连 / Reconnecting ({}/3) …", retries + 1);
+            eprintln!("Reconnecting ({}/3) …", retries + 1);
             std::thread::sleep(Duration::from_secs(1 << retries));
             retries += 1;
             match reconnect(root, &route.device, pinned) {

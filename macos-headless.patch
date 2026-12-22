@@ -24,20 +24,6 @@ index e4e8477..a220319 100644
 +The downstream text-only controller patch saves private ownership metadata before OPEN. Recovery only removes owned orphaned terminals matching the account/controller, session ID, positive creation timestamp, and recorded host-specific recovery policy. Explicit attachment rescues a task from automatic deletion; missing identity and interrupted OPEN remain pending for review. Offline inspection uses no UU connection. The journal never stores credentials, commands, or terminal output.
 +
 +Live Windows inventories retain `running` after viewer death. V2 records opt only newly owned native Windows ephemeral sessions into process-state recovery, requiring the old owner, matching account/controller and creation identity, plus stable activity on a second inventory. V1 records remain detached-only, and explicit attachment retires ownership. Activity checks do not establish cross-controller attachment exclusion.
-diff --git a/README.md b/README.md
-index 8075647..8088538 100644
---- a/README.md
-+++ b/README.md
-@@ -755,3 +755,9 @@ SDL 控制端可通过现有桌面 CONTROL 通道向 Windows / 本项目 Linux 
- 不支持 Guide 键、多手柄和自适应扳机；休眠、强制退出及断网恢复尚未全面验证。
- 一名报告用户在一组 Windows + Steam Deck 上测试了输入、手机热点、重连与震动。
- 详见[协议证据、设计与限制](docs/deckpad-native-gamepad.md)。
-+
-+## Headless controller recovery / 无屏幕控制端恢复
-+
-+本补丁为无屏幕控制端增加私有的持久归属记录。新建终端前，恢复逻辑核对账号与控制端身份、会话编号、正值 `created_at_ms` 与对应主机的恢复策略；信息缺失或归属不明时保留会话。明确接回已有任务会解除其自动删除记录。离线检查不调用 UU；记录不保存命令、终端输出或凭据。
-+
-+Windows 实机清单在控制端消失后仍报告 `running`。初始归属清单确认原生 Windows 形状后，版本 2 记录仅为本工具新建临时会话启用进程状态恢复：要求旧后台、同身份与创建时间，并复查稳定的最近活动。旧版记录保持 `detached_only`，显式接回的任务解除记录；无跨控制端接入查询保证。
 diff --git a/build.rs b/build.rs
 index 0c3b0aa..9f17fd2 100644
 --- a/build.rs
@@ -69,8 +55,15 @@ index c9f30eb..c350d68 100644
              .iter().filter(|(_, v)| v.is_empty()).map(|(k, _)| *k).collect();
          if missing.is_empty() { Ok(creds) } else { Err(format!("missing credential settings: {}", missing.join(", "))) }
      }
+diff --git a/src/i18n.rs b/src/i18n.rs
+--- a/src/i18n.rs
++++ b/src/i18n.rs
+@@ -19,2 +19,3 @@
+ fn detect() -> bool {
++    if cfg!(feature = "headless-tools") { return true; }
+     if let Some(english) = environment_choice() { return english; }
 diff --git a/src/login.rs b/src/login.rs
-index 7dc3587..e3ae573 100644
+index 7dc3587..79f6bc7 100644
 --- a/src/login.rs
 +++ b/src/login.rs
 @@ -16,8 +16,7 @@ use std::time::Duration;
@@ -114,31 +107,31 @@ index 7dc3587..e3ae573 100644
 -    std::fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))?;
 +    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 +    let path=crate::config::path();
-+    let dir=path.parent().ok_or("登录路径无父目录 / Login path has no parent")?;
-+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|_|"无法创建登录目录 / Cannot create login directory")?;
-+    let metadata=std::fs::symlink_metadata(dir).map_err(|_|"无法检查登录目录 / Cannot inspect login directory")?;
++    let dir=path.parent().ok_or("Login path has no parent")?;
++    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|_|"Cannot create login directory")?;
++    let metadata=std::fs::symlink_metadata(dir).map_err(|_|"Cannot inspect login directory")?;
 +    if !metadata.is_dir() || metadata.uid()!=unsafe{libc::geteuid()} || metadata.mode() & 0o022!=0 {
-+        return Err("登录目录不安全 / Login directory is not safe".into());
++        return Err("Login directory is not safe".into());
 +    }
 +    match std::fs::symlink_metadata(&path) {
-+        Ok(metadata) if !metadata.is_file() || metadata.uid()!=unsafe{libc::geteuid()} || metadata.mode()&0o077!=0=>return Err("登录文件必须是当前用户的私有普通文件 / Login file must be a private regular file owned by the current user".into()),
++        Ok(metadata) if !metadata.is_file() || metadata.uid()!=unsafe{libc::geteuid()} || metadata.mode()&0o077!=0=>return Err("Login file must be a private regular file owned by the current user".into()),
 +        Ok(_)=>{},
 +        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{},
-+        Err(_)=>return Err("无法检查登录文件 / Cannot inspect login file".into()),
++        Err(_)=>return Err("Cannot inspect login file".into()),
 +    }
-+    let bytes=serde_json::to_vec_pretty(cfg).map_err(|_|"无法编码登录信息 / Cannot encode login data")?;
-+    if bytes.len()>65536{return Err("登录信息超过大小限制 / Login data exceeds limit".into())}
++    let bytes=serde_json::to_vec_pretty(cfg).map_err(|_|"Cannot encode login data")?;
++    if bytes.len()>65536{return Err("Login data exceeds limit".into())}
 +    let tmp=dir.join(format!(".uu-login-{}.tmp",random_uuid()));
 +    struct Pending(std::path::PathBuf);
 +    impl Drop for Pending {
 +        fn drop(&mut self) {let _=std::fs::remove_file(&self.0);}
 +    }
-+    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp).map_err(|_|"无法创建私有登录暂存文件 / Cannot create private login staging file")?;
++    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp).map_err(|_|"Cannot create private login staging file")?;
 +    let _pending=Pending(tmp.clone());
-+    file.write_all(&bytes).map_err(|_|"无法写入登录信息 / Cannot write login data")?;
-+    file.sync_all().map_err(|_|"无法同步登录信息 / Cannot synchronize login data")?;
-+    std::fs::rename(&tmp,&path).map_err(|_|"无法保存登录信息 / Cannot commit login data")?;
-+    std::fs::File::open(dir).and_then(|file|file.sync_all()).map_err(|_|"无法同步登录目录 / Cannot synchronize login directory")?;
++    file.write_all(&bytes).map_err(|_|"Cannot write login data")?;
++    file.sync_all().map_err(|_|"Cannot synchronize login data")?;
++    std::fs::rename(&tmp,&path).map_err(|_|"Cannot commit login data")?;
++    std::fs::File::open(dir).and_then(|file|file.sync_all()).map_err(|_|"Cannot synchronize login directory")?;
      Ok(path)
  }
  
@@ -151,13 +144,13 @@ index 7dc3587..e3ae573 100644
 -    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?; }
 -    let file = std::fs::OpenOptions::new().create(true).write(true).mode(0o600).open(&path)
 -        .map_err(|e| format!("open {}: {e}", path.display()))?;
-+    if let Some(dir)=path.parent(){std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|_|"无法创建登录目录 / Cannot create login directory")?;}
++    if let Some(dir)=path.parent(){std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|_|"Cannot create login directory")?;}
 +    let file = std::fs::OpenOptions::new().create(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path)
-+        .map_err(|_| "无法打开私有登录锁 / Cannot open private login lock")?;
++        .map_err(|_| "Cannot open private login lock")?;
 +    {
 +        use std::os::unix::fs::MetadataExt;
-+        let metadata=file.metadata().map_err(|_|"无法检查登录锁 / Cannot inspect login lock")?;
-+        if !metadata.is_file() || metadata.uid()!=unsafe{libc::geteuid()} || metadata.mode()&0o077!=0 {return Err("登录锁权限不安全 / Login lock is not private".into())}
++        let metadata=file.metadata().map_err(|_|"Cannot inspect login lock")?;
++        if !metadata.is_file() || metadata.uid()!=unsafe{libc::geteuid()} || metadata.mode()&0o077!=0 {return Err("Login lock is not private".into())}
 +    }
      if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
          return Err("another login is already in progress (login window already open)".into());
@@ -172,8 +165,8 @@ index 7dc3587..e3ae573 100644
          if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
 -        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|_| "Cannot open the identity lock")?;
 +        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path).map_err(|_| "Cannot open the identity lock")?;
-+        let metadata=file.metadata().map_err(|_|"无法检查身份锁 / Cannot inspect identity lock")?;
-+        if !metadata.is_file() || metadata.uid()!=unsafe{libc::geteuid()} || metadata.mode()&0o077!=0{return Err("身份锁权限不安全 / Identity lock is not private".into())}
++        let metadata=file.metadata().map_err(|_|"Cannot inspect identity lock")?;
++        if !metadata.is_file() || metadata.uid()!=unsafe{libc::geteuid()} || metadata.mode()&0o077!=0{return Err("Identity lock is not private".into())}
          if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 { return Err("Cannot lock the device identity".into()) }
          Ok(Self(file))
      }
@@ -185,6 +178,44 @@ index 7dc3587..e3ae573 100644
          if let Some(path)=std::env::var_os("UU_LOGIN_QR_PNG") {
              use std::io::Write;
              use std::os::unix::fs::OpenOptionsExt;
+@@ -363,7 +391,7 @@ pub(crate) async fn flow(ui: &LoginUi) -> Result<String, String> {
+             let mut file=std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).map_err(|e|e.to_string())?;
+             file.write_all(&crate::cursor::encode_png(edge as u32,edge as u32,&rgba)).map_err(|e|e.to_string())?;
+         }
+-        if !ui.quiet() { println!("\nScan with the UU Remote mobile app (网易UU远程 App 扫码登录):\n{}", render_qr(&url)?); }
++        if !ui.quiet() { println!("\nScan this QR code with the UU Remote mobile app.\n{}", render_qr(&url)?); }
+         let mut login_status = 1i64;
+         let failure = loop {
+             let query = json!({"token": ticket, "qrcode_jump_url": url, "login_status": login_status});
+@@ -384,7 +412,7 @@ pub(crate) async fn flow(ui: &LoginUi) -> Result<String, String> {
+                 }
+                 QrPollAction::Scanned => {
+                     login_status = 2;
+-                    println!("已扫码，请在手机上确认 (scanned, confirm on the phone)");
++                    println!("QR code scanned. Confirm sign-in on your phone.");
+                     ui.status(crate::i18n::s("已扫码，请在手机上确认登录","Scanned, confirm the sign-in on your phone"), Tone::Ok);
+                 }
+                 QrPollAction::Refresh(delay) => {
+@@ -393,7 +421,7 @@ pub(crate) async fn flow(ui: &LoginUi) -> Result<String, String> {
+                     break "";
+                 }
+                 QrPollAction::Confirmed => {
+-                    println!("已确认，正在完成登录 (confirmed, completing login)");
++                    println!("Confirmed. Finishing sign-in…");
+                     ui.status(crate::i18n::s("已确认，正在完成登录…","Confirmed, finishing sign-in…"), Tone::Info);
+                     let body = json!({"token": ticket, "qrcode_jump_url": url});
+                     let (status, resp) = match client.post_with_timeout("/api/v1/login/by_qrcode", Some(&body), timeout).await {
+@@ -451,8 +479,8 @@ async fn wait_for_refresh(ui: &LoginUi, reason: &str) {
+     ui.status(&crate::tr!("{reason}，请点击「刷新二维码」","{reason}. Click \"Refresh QR code\"."), Tone::Error);
+     ui.offer_refresh(true);
+     let terminal = !ui.quiet() && std::io::stdin().is_terminal();
+-    if terminal { println!("{reason}. Press Enter to show a new QR code (按回车刷新二维码)"); }
+-    else { println!("{reason}; waiting for 刷新二维码{}", if ui.shown() { "" } else { " (a new QR code follows in 60 s)" }); }
++    if terminal { println!("{reason}. Press Enter to show a new QR code."); }
++    else { println!("{reason}. Waiting for a QR code refresh{}", if ui.shown() { "" } else { " (a new QR code follows in 60 s)" }); }
+     let mut line = terminal.then(|| tokio::task::spawn_blocking(|| { let mut s = String::new(); let _ = std::io::stdin().read_line(&mut s); }));
+     let started = std::time::Instant::now();
+     loop {
 @@ -467,6 +495,74 @@ async fn wait_for_refresh(ui: &LoginUi, reason: &str) {
  #[cfg(test)]
  mod tests {
@@ -261,20 +292,19 @@ index 7dc3587..e3ae573 100644
      fn qr_poll_keeps_waiting_scanned_and_confirmed_distinct() {
          let reply = |status| json!({"code": 0, "data": {"status": status}});
 diff --git a/src/viewer/api.rs b/src/viewer/api.rs
-index ee744f6..1080807 100644
+index ee744f6..bddb474 100644
 --- a/src/viewer/api.rs
 +++ b/src/viewer/api.rs
-@@ -38,6 +38,9 @@ impl std::fmt::Display for Error {
+@@ -38,6 +38,8 @@ impl std::fmt::Display for Error {
      // The server's short message is user-facing (e.g. 2002 「被控端正在被远控中，无法发起连接」).
      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
          match self {
-+            Error::Api(2007, _) => f.write_str(crate::i18n::s(
-+                "UU 拒绝了旧版客户端。请更新 uu-headless 并重新构建内置后端（错误码 2007）",
-+                "UU rejected an outdated client. Update uu-headless and rebuild its bundled viewer (error 2007)")),
++            Error::Api(2007, _) => f.write_str(
++                "UU rejected an outdated client. Update uu-headless and rebuild its bundled viewer (error 2007)"),
              // Observed 2002: the target already has a controller (another viewer, a phone).
              Error::Api(2002, _) => f.write_str(crate::i18n::s("被控端正在被远控中，无法发起连接（错误码 2002）",
                  "This computer is already being controlled from another device; disconnect there and try again (error 2002)")),
-@@ -261,6 +264,12 @@ mod tests {
+@@ -261,6 +263,12 @@ mod tests {
          assert_eq!(parse_share(200,json!({"code":0,"msg":"","data":{}}),&[]).err().unwrap(),Error::InvalidResponse);
      }
      #[test]
@@ -1044,7 +1074,7 @@ index 5cc95bb..bee77f4 100644
  async fn opus_and_video_tracks_are_received_independently_in_memory() {
      tokio::time::timeout(Duration::from_secs(10),async {
 diff --git a/src/viewer/tools/cli.rs b/src/viewer/tools/cli.rs
-index f574e4f..85e6da1 100644
+index f574e4f..2cbdc57 100644
 --- a/src/viewer/tools/cli.rs
 +++ b/src/viewer/tools/cli.rs
 @@ -1,73 +1,373 @@
@@ -1326,7 +1356,7 @@ index f574e4f..85e6da1 100644
 +            _ = hangup.recv() => break,
 +            _ = tokio::signal::ctrl_c(), if check => break,
 +            _ = tokio::time::sleep_until(deadline), if ssh.as_ref().is_some_and(|session| session.check || !session.sent) => {
-+                return Err("等待 Windows 或 SSH 超时 / Timed out waiting for Windows or SSH".into());
++                return Err("Timed out waiting for Windows or SSH".into());
 +            }
 +            n = async { read_tty(&mut input.as_mut().unwrap().file, &mut buf).await }, if input.is_some() => {
 +                let n = n.map_err(|_| "TTY read failed")?;
@@ -1622,7 +1652,7 @@ index 0000000..107cb36
 +}
 diff --git a/src/viewer/tools/execution.rs b/src/viewer/tools/execution.rs
 new file mode 100644
-index 0000000..f02e4b1
+index 0000000..9c8ea4a
 --- /dev/null
 +++ b/src/viewer/tools/execution.rs
 @@ -0,0 +1,818 @@
@@ -1703,12 +1733,12 @@ index 0000000..f02e4b1
 +impl Request {
 +    pub fn load() -> Result<Self, String> {
 +        let encoded = std::env::var("UU_EXEC_REQUEST")
-+            .map_err(|_| "执行请求缺失 / Execution request is missing")?;
++            .map_err(|_| "Execution request is missing")?;
 +        if encoded.len() > 120000 {
-+            return Err("执行请求过大 / Execution request is too large".into());
++            return Err("Execution request is too large".into());
 +        }
 +        let request: Self = serde_json::from_str(&encoded)
-+            .map_err(|_| "执行请求格式无效 / Invalid execution request")?;
++            .map_err(|_| "Invalid execution request")?;
 +        request.validate()?;
 +        Ok(request)
 +    }
@@ -1727,7 +1757,7 @@ index 0000000..f02e4b1
 +                .as_ref()
 +                .is_some_and(|argv| argv.first().is_none_or(String::is_empty))
 +        {
-+            return Err("执行参数无效 / Invalid execution parameters".into());
++            return Err("Invalid execution parameters".into());
 +        }
 +        let mut size = 0;
 +        for value in self
@@ -1738,11 +1768,11 @@ index 0000000..f02e4b1
 +        {
 +            size += value.len();
 +            if value.contains('\0') {
-+                return Err("执行内容包含 NUL / Execution input contains NUL".into());
++                return Err("Execution input contains NUL".into());
 +            }
 +        }
 +        if size > SCRIPT_LIMIT {
-+            return Err("执行内容过大 / Execution input exceeds limit".into());
++            return Err("Execution input exceeds limit".into());
 +        }
 +        if let Some(route) = &self.ssh {
 +            route.validate()?;
@@ -1934,7 +1964,7 @@ index 0000000..f02e4b1
 +        windows::launch(request, shell, gateway, nonce)?
 +    };
 +    if payload.len() > 512 * 1024 {
-+        return Err("执行内容编码后过大 / Encoded execution input is too large".into());
++        return Err("Encoded execution input is too large".into());
 +    }
 +    let command = if let Some(route) = &request.ssh {
 +        let args = route.execution_arguments(&program)?;
@@ -3136,7 +3166,7 @@ index 0000000..cf2bd7b
 +}
 diff --git a/src/viewer/tools/file_ipc.rs b/src/viewer/tools/file_ipc.rs
 new file mode 100644
-index 0000000..323bc4d
+index 0000000..80d47db
 --- /dev/null
 +++ b/src/viewer/tools/file_ipc.rs
 @@ -0,0 +1,378 @@
@@ -3182,7 +3212,7 @@ index 0000000..323bc4d
 +            || remote.contains('\0')
 +            || local.is_some_and(|path| !path.is_absolute())
 +        {
-+            return Err("文件路径无效 / Invalid file path".into());
++            return Err("Invalid file path".into());
 +        }
 +        Ok(())
 +    }
@@ -3260,7 +3290,7 @@ index 0000000..323bc4d
 +                    .any(|row| row.name.eq_ignore_ascii_case(name))
 +                {
 +                    return Err(
-+                        "目标已存在，拒绝覆盖 / Destination already exists; refusing overwrite"
++                        "Destination already exists; refusing overwrite"
 +                            .into(),
 +                    );
 +                }
@@ -3270,7 +3300,7 @@ index 0000000..323bc4d
 +            Request::Get { remote, local } => {
 +                if std::fs::symlink_metadata(local).is_ok() {
 +                    return Err(
-+                        "目标已存在，拒绝覆盖 / Destination already exists; refusing overwrite"
++                        "Destination already exists; refusing overwrite"
 +                            .into(),
 +                    );
 +                }
@@ -3293,7 +3323,7 @@ index 0000000..323bc4d
 +        let Ok(slot) = self.gate.clone().try_lock_owned() else {
 +            let _ = terminal_ipc::write(
 +                &mut socket,
-+                &Message::FileDone(Outcome::failure("文件传输正忙 / A file transfer is already running")),
++                &Message::FileDone(Outcome::failure("A file transfer is already running")),
 +            )
 +            .await;
 +            return;
@@ -3301,7 +3331,7 @@ index 0000000..323bc4d
 +        if self.closing.load(Ordering::Acquire) {
 +            let _ = terminal_ipc::write(
 +                &mut socket,
-+                &Message::FileDone(Outcome::failure("连接正在关闭 / Connection is closing")),
++                &Message::FileDone(Outcome::failure("Connection is closing")),
 +            )
 +            .await;
 +            return;
@@ -3320,7 +3350,7 @@ index 0000000..323bc4d
 +            let _slot = slot;
 +            let mut cancelled = *cancellation.borrow() || worker.closing.load(Ordering::Acquire);
 +            let result = if cancelled {
-+                Err("文件传输已取消 / File transfer cancelled".into())
++                Err("File transfer cancelled".into())
 +            } else {
 +                let operation = worker.perform(&request);
 +                tokio::pin!(operation);
@@ -3331,7 +3361,7 @@ index 0000000..323bc4d
 +                        worker.core.cancel();
 +                        match tokio::time::timeout(std::time::Duration::from_secs(8),&mut operation).await {
 +                            Ok(result)=>result,
-+                            Err(_)=>{worker.core.poison();Err("文件传输清理未确认 / File cleanup unconfirmed".into())},
++                            Err(_)=>{worker.core.poison();Err("File cleanup unconfirmed".into())},
 +                        }
 +                    },
 +                }
@@ -3847,7 +3877,7 @@ index 9970464..1174559 100644
                      if let Some(mut d)=open.remove(&index){
 diff --git a/src/viewer/tools/groups.rs b/src/viewer/tools/groups.rs
 new file mode 100644
-index 0000000..c7c27f0
+index 0000000..e499b75
 --- /dev/null
 +++ b/src/viewer/tools/groups.rs
 @@ -0,0 +1,625 @@
@@ -4033,12 +4063,12 @@ index 0000000..c7c27f0
 +                let mut bytes = Vec::new();
 +                file.take(LIMIT + 1)
 +                    .read_to_end(&mut bytes)
-+                    .map_err(|_| "无法读取会话记录 / Cannot read session metadata")?;
++                    .map_err(|_| "Cannot read session metadata")?;
 +                if bytes.len() as u64 > LIMIT {
-+                    return Err("会话记录超出大小限制 / Session metadata exceeds size limit".into());
++                    return Err("Session metadata exceeds size limit".into());
 +                }
 +                let mut saved: Document = serde_json::from_slice(&bytes).map_err(|_| {
-+                    "会话记录无效，原文件已保留 / Invalid session metadata; original file preserved"
++                    "Invalid session metadata; original file preserved"
 +                })?;
 +                if ![1, 2].contains(&saved.version)
 +                    || saved.device != device
@@ -4046,7 +4076,7 @@ index 0000000..c7c27f0
 +                    || saved.sessions.len() > 128
 +                {
 +                    return Err(
-+                        "会话记录身份或版本不匹配 / Session metadata identity or version mismatch"
++                        "Session metadata identity or version mismatch"
 +                            .into(),
 +                    );
 +                }
@@ -4061,14 +4091,14 @@ index 0000000..c7c27f0
 +                                || !labels.insert(member.name.clone()))
 +                        {
 +                            return Err(
-+                                "终端名称无效或重复 / Invalid or duplicate terminal name".into()
++                                "Invalid or duplicate terminal name".into()
 +                            );
 +                        }
 +                    }
 +                    for member in &mut session.terminals {
 +                        if member.name.is_empty() {
 +                            if !legacy {
-+                                return Err("终端名称缺失 / Missing terminal name".into());
++                                return Err("Missing terminal name".into());
 +                            }
 +                            member.name = available_name(member.terminal_id, &labels);
 +                            labels.insert(member.name.clone());
@@ -4089,18 +4119,18 @@ index 0000000..c7c27f0
 +                                || !ids.insert(member.terminal_id)
 +                        })
 +                    {
-+                        return Err("会话记录中的对象身份无效 / Invalid session or terminal identity in metadata".into());
++                        return Err("Invalid session or terminal identity in metadata".into());
 +                    }
 +                }
 +                if total > 1024 {
-+                    return Err("登记终端数量超限 / Too many managed terminals".into());
++                    return Err("Too many managed terminals".into());
 +                }
 +                saved.version = 2;
 +                document = saved;
 +            }
 +            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
 +            Err(_) => {
-+                return Err("无法读取私有会话记录 / Cannot read private session metadata".into())
++                return Err("Cannot read private session metadata".into())
 +            }
 +        }
 +        Ok(Self(Arc::new(Inner {
@@ -4121,14 +4151,14 @@ index 0000000..c7c27f0
 +        let mut next = current.clone();
 +        let result = change(&mut next)?;
 +        let bytes = serde_json::to_vec(&next)
-+            .map_err(|_| "无法编码会话记录 / Cannot encode session metadata")?;
++            .map_err(|_| "Cannot encode session metadata")?;
 +        if bytes.len() as u64 > LIMIT {
-+            return Err("会话记录超出大小限制 / Session metadata exceeds size limit".into());
++            return Err("Session metadata exceeds size limit".into());
 +        }
 +        if let Some(path) = &self.0.path {
 +            let directory = path
 +                .parent()
-+                .ok_or("会话记录路径无效 / Invalid session metadata path")?;
++                .ok_or("Invalid session metadata path")?;
 +            recovery::private_directory(directory, false)?;
 +            // Validate an existing destination before replacing it; never erase
 +            // a symlink or special file in place of our own state document.
@@ -4136,7 +4166,7 @@ index 0000000..c7c27f0
 +                Ok(_) => {}
 +                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
 +                Err(_) => {
-+                    return Err("会话记录目标不安全 / Unsafe session metadata destination".into())
++                    return Err("Unsafe session metadata destination".into())
 +                }
 +            }
 +            let temporary = directory.join(format!(".session-{}", crate::viewer::wire::uuid()));
@@ -4148,16 +4178,16 @@ index 0000000..c7c27f0
 +                    .mode(0o600)
 +                    .custom_flags(libc::O_NOFOLLOW)
 +                    .open(&temporary)
-+                    .map_err(|_| "无法暂存会话记录 / Cannot stage session metadata")?;
++                    .map_err(|_| "Cannot stage session metadata")?;
 +                file.write_all(&bytes)
 +                    .and_then(|_| file.sync_all())
-+                    .map_err(|_| "无法同步会话记录 / Cannot sync session metadata")?;
++                    .map_err(|_| "Cannot sync session metadata")?;
 +                std::fs::rename(&temporary, path)
-+                    .map_err(|_| "无法提交会话记录 / Cannot commit session metadata")?;
++                    .map_err(|_| "Cannot commit session metadata")?;
 +                committed = true;
 +                File::open(directory)
 +                    .and_then(|directory| directory.sync_all())
-+                    .map_err(|_| "无法同步会话记录目录 / Cannot sync session metadata directory")?;
++                    .map_err(|_| "Cannot sync session metadata directory")?;
 +                Ok(())
 +            })();
 +            if let Err(error) = written {
@@ -4174,10 +4204,10 @@ index 0000000..c7c27f0
 +
 +    pub fn require(&self, name: &str) -> Result<(), String> {
 +        if !valid_name(name) {
-+            return Err("会话名称无效 / Invalid session name".into());
++            return Err("Invalid session name".into());
 +        }
 +        if !self.0.document.lock().unwrap().sessions.contains_key(name) {
-+            return Err("会话不存在，请先执行 uu session new / Session does not exist; create it with uu session new".into());
++            return Err("Session does not exist; create it with uu session new".into());
 +        }
 +        Ok(())
 +    }
@@ -4191,16 +4221,16 @@ index 0000000..c7c27f0
 +            .sessions
 +            .get(name)
 +            .map(|session| session.id.clone())
-+            .ok_or_else(|| "会话已不存在 / Session no longer exists".into())
++            .ok_or_else(|| "Session no longer exists".into())
 +    }
 +
 +    pub fn create(&self, name: &str) -> Result<Value, String> {
 +        if !valid_name(name) {
-+            return Err("会话名称无效 / Invalid session name".into());
++            return Err("Invalid session name".into());
 +        }
 +        self.update(|document| {
-+            if document.sessions.contains_key(name) { return Err("会话已存在 / Session already exists".into()); }
-+            if document.sessions.len() >= 128 { return Err("会话数量已达上限 / Session limit reached".into()); }
++            if document.sessions.contains_key(name) { return Err("Session already exists".into()); }
++            if document.sessions.len() >= 128 { return Err("Session limit reached".into()); }
 +            let session = Session { id: crate::viewer::wire::uuid(), name: name.into(), created_at_ms: timestamp(), terminals: Vec::new() };
 +            let result = json!({"ok":true,"session":{"id":session.id,"name":name,"created_at_ms":session.created_at_ms,"terminal_count":0}});
 +            document.sessions.insert(name.into(), session);
@@ -4224,7 +4254,7 @@ index 0000000..c7c27f0
 +        let identity = self.identity(name)?;
 +        if let Some(label) = label {
 +            if !valid_terminal_name(label) {
-+                return Err("终端名称无效，纯数字保留给 ID / Invalid terminal name; numeric selectors are reserved for ids".into());
++                return Err("Invalid terminal name; numeric selectors are reserved for ids".into());
 +            }
 +            if self
 +                .members(name)?
@@ -4232,7 +4262,7 @@ index 0000000..c7c27f0
 +                .any(|member| member.name == label)
 +            {
 +                return Err(
-+                    "该会话内终端名称已存在 / Terminal name already exists in this session".into(),
++                    "Terminal name already exists in this session".into(),
 +                );
 +            }
 +        }
@@ -4259,10 +4289,10 @@ index 0000000..c7c27f0
 +        label: Option<&str>,
 +    ) -> Result<String, String> {
 +        if terminal_id == 0 || created_at_ms == 0 {
-+            return Err("无法登记未经确认的终端 / Cannot register an unconfirmed terminal".into());
++            return Err("Cannot register an unconfirmed terminal".into());
 +        }
 +        if label.is_some_and(|label| !valid_terminal_name(label)) {
-+            return Err("终端名称无效 / Invalid terminal name".into());
++            return Err("Invalid terminal name".into());
 +        }
 +        self.update(|document| {
 +            if document.sessions.values().any(|session| {
@@ -4272,7 +4302,7 @@ index 0000000..c7c27f0
 +                    .any(|member| member.terminal_id == terminal_id)
 +            }) {
 +                return Err(
-+                    "终端已归属于一个会话 / Terminal is already assigned to a session".into(),
++                    "Terminal is already assigned to a session".into(),
 +                );
 +            }
 +            if document
@@ -4282,15 +4312,15 @@ index 0000000..c7c27f0
 +                .sum::<usize>()
 +                >= 1024
 +            {
-+                return Err("登记终端数量已达上限 / Managed terminal limit reached".into());
++                return Err("Managed terminal limit reached".into());
 +            }
 +            let session = document
 +                .sessions
 +                .get_mut(name)
-+                .ok_or("会话已不存在 / Session no longer exists")?;
++                .ok_or("Session no longer exists")?;
 +            if session.id != identity {
 +                return Err(
-+                    "创建终端期间会话已被替换 / Session was replaced during terminal creation"
++                    "Session was replaced during terminal creation"
 +                        .into(),
 +                );
 +            }
@@ -4304,7 +4334,7 @@ index 0000000..c7c27f0
 +                .unwrap_or_else(|| available_name(terminal_id, &used));
 +            if used.contains(&label) {
 +                return Err(
-+                    "该会话内终端名称已存在 / Terminal name already exists in this session".into(),
++                    "Terminal name already exists in this session".into(),
 +                );
 +            }
 +            session.terminals.push(Member {
@@ -4325,16 +4355,16 @@ index 0000000..c7c27f0
 +                .parse::<u32>()
 +                .ok()
 +                .filter(|id| *id != 0)
-+                .ok_or("终端 ID 无效 / Invalid terminal id")?;
++                .ok_or("Invalid terminal id")?;
 +            members.into_iter().find(|member| member.terminal_id == id)
 +        } else {
 +            if !valid_terminal_name(selector) {
-+                return Err("终端名称无效 / Invalid terminal name".into());
++                return Err("Invalid terminal name".into());
 +            }
 +            members.into_iter().find(|member| member.name == selector)
 +        };
 +        member.ok_or_else(|| {
-+            "指定会话内没有该终端 / Terminal not found in the selected session".into()
++            "Terminal not found in the selected session".into()
 +        })
 +    }
 +
@@ -4345,7 +4375,7 @@ index 0000000..c7c27f0
 +        selectors: &[String],
 +    ) -> Result<Value, String> {
 +        if selectors.is_empty() || selectors.len() > 128 {
-+            return Err("终端选择数量无效 / Invalid terminal selection count".into());
++            return Err("Invalid terminal selection count".into());
 +        }
 +        // Resolve the entire selection before the first remote mutation.
 +        let ids = selectors
@@ -4367,7 +4397,7 @@ index 0000000..c7c27f0
 +            .sessions
 +            .get(name)
 +            .map(|session| session.terminals.clone())
-+            .ok_or_else(|| "会话已不存在 / Session no longer exists".into())
++            .ok_or_else(|| "Session no longer exists".into())
 +    }
 +
 +    pub fn validate_attachment(&self, name: &str, id: u32, rows: &[Value]) -> Result<(), String> {
@@ -4375,9 +4405,9 @@ index 0000000..c7c27f0
 +            .members(name)?
 +            .into_iter()
 +            .find(|member| member.terminal_id == id)
-+            .ok_or("终端不属于指定会话 / Terminal does not belong to this session")?;
++            .ok_or("Terminal does not belong to this session")?;
 +        if !rows.iter().any(|row| matches(&member, row)) {
-+            return Err("终端已结束或身份已变化 / Terminal ended or its identity changed".into());
++            return Err("Terminal ended or its identity changed".into());
 +        }
 +        Ok(())
 +    }
@@ -4400,7 +4430,7 @@ index 0000000..c7c27f0
 +            document
 +                .sessions
 +                .get_mut(name)
-+                .ok_or("会话已不存在 / Session no longer exists")?
++                .ok_or("Session no longer exists")?
 +                .terminals
 +                .retain(|member| member.terminal_id != id);
 +            Ok(())
@@ -4425,7 +4455,7 @@ index 0000000..c7c27f0
 +                    .iter()
 +                    .any(|id| !members.iter().any(|member| member.terminal_id == *id))
 +            {
-+                return Err("终端不属于指定会话 / Terminal does not belong to this session".into());
++                return Err("Terminal does not belong to this session".into());
 +            }
 +            members.retain(|member| ids.contains(&member.terminal_id));
 +        }
@@ -4445,7 +4475,7 @@ index 0000000..c7c27f0
 +                    .iter()
 +                    .any(|row| matches(&member, row))
 +                {
-+                    return Err("终端关闭未获确认，原会话已保留 / Terminal close unconfirmed; session preserved".into());
++                    return Err("Terminal close unconfirmed; session preserved".into());
 +                }
 +                closed.push(member.terminal_id);
 +            } else {
@@ -4458,11 +4488,11 @@ index 0000000..c7c27f0
 +                if !document
 +                    .sessions
 +                    .get(name)
-+                    .ok_or("会话已不存在 / Session no longer exists")?
++                    .ok_or("Session no longer exists")?
 +                    .terminals
 +                    .is_empty()
 +                {
-+                    return Err("会话仍有终端 / Session still has terminals".into());
++                    return Err("Session still has terminals".into());
 +                }
 +                document.sessions.remove(name);
 +                Ok(())
@@ -4843,7 +4873,7 @@ index 0000000..1fe4198
 +}
 diff --git a/src/viewer/tools/lifecycle.rs b/src/viewer/tools/lifecycle.rs
 new file mode 100644
-index 0000000..4894805
+index 0000000..ce1b7b2
 --- /dev/null
 +++ b/src/viewer/tools/lifecycle.rs
 @@ -0,0 +1,417 @@
@@ -5092,7 +5122,7 @@ index 0000000..4894805
 +        terminal.detach(wire).await?;
 +        if !still_owned(&terminal.list_sessions().await?, owned, self.creation_time())? {
 +            return Err(
-+                "新会话已结束，未保留 / The new terminal session ended before preservation".into(),
++                "The new terminal session ended before preservation".into(),
 +            );
 +        }
 +        self.complete()?;
@@ -5286,7 +5316,7 @@ index 3fa5036..62ae341 100644
  use crate::protocol::{decode_wire,WireValue};
 diff --git a/src/viewer/tools/recovery.rs b/src/viewer/tools/recovery.rs
 new file mode 100644
-index 0000000..0c30c16
+index 0000000..22eb831
 --- /dev/null
 +++ b/src/viewer/tools/recovery.rs
 @@ -0,0 +1,610 @@
@@ -5409,7 +5439,7 @@ index 0000000..0c30c16
 +            .bytes()
 +            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 +    {
-+        return Err("恢复记录的设备 ID 无效 / Invalid recovery device ID".into());
++        return Err("Invalid recovery device ID".into());
 +    }
 +    Ok(format!("{:x}", Sha256::digest(device.as_bytes())))
 +}
@@ -5421,20 +5451,20 @@ index 0000000..0c30c16
 +            .recursive(true)
 +            .mode(0o700)
 +            .create(directory)
-+            .map_err(|_| "无法创建清理记录目录 / Cannot create cleanup record directory")?;
++            .map_err(|_| "Cannot create cleanup record directory")?;
 +    }
 +    let metadata = match std::fs::symlink_metadata(directory) {
 +        Ok(metadata) => metadata,
 +        Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
 +        Err(_) => {
-+            return Err("无法检查清理记录目录 / Cannot inspect cleanup record directory".into())
++            return Err("Cannot inspect cleanup record directory".into())
 +        }
 +    };
 +    if !metadata.is_dir()
 +        || metadata.uid() != unsafe { libc::geteuid() }
 +        || metadata.mode() & 0o077 != 0
 +    {
-+        return Err("清理记录目录必须属于当前用户且权限为 700 / Cleanup record directory must be private and owned by the current user (mode 700)".into());
++        return Err("Cleanup record directory must be private and owned by the current user (mode 700)".into());
 +    }
 +    Ok(true)
 +}
@@ -5476,17 +5506,17 @@ index 0000000..0c30c16
 +    let file = match private_file(&directory.join(format!("{name}.json")), false) {
 +        Ok(file) => file,
 +        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(empty()),
-+        Err(_) => return Err("无法读取私有清理记录 / Cannot read private cleanup records".into()),
++        Err(_) => return Err("Cannot read private cleanup records".into()),
 +    };
 +    let mut bytes = Vec::new();
 +    file.take(LIMIT + 1)
 +        .read_to_end(&mut bytes)
-+        .map_err(|_| "无法读取清理记录 / Cannot read cleanup records")?;
++        .map_err(|_| "Cannot read cleanup records")?;
 +    if bytes.len() as u64 > LIMIT {
-+        return Err("清理记录超出大小限制 / Cleanup records exceed size limit".into());
++        return Err("Cleanup records exceed size limit".into());
 +    }
 +    let document: Document = serde_json::from_slice(&bytes).map_err(|_| {
-+        "清理记录格式无效，原文件已保留 / Invalid cleanup records; file was preserved"
++        "Invalid cleanup records; file was preserved"
 +    })?;
 +    let mut ids = std::collections::HashSet::new();
 +    if ![1, 2].contains(&document.version)
@@ -5513,7 +5543,7 @@ index 0000000..0c30c16
 +                || !ids.insert(record.record_id.clone())
 +        })
 +    {
-+        return Err("清理记录身份或版本无效，原文件已保留 / Invalid cleanup identity or version; file was preserved".into());
++        return Err("Invalid cleanup identity or version; file was preserved".into());
 +    }
 +    Ok(document)
 +}
@@ -5558,23 +5588,23 @@ index 0000000..0c30c16
 +            .0
 +            .gate
 +            .lock()
-+            .map_err(|_| "清理记录锁失败 / Cleanup journal lock failed")?;
++            .map_err(|_| "Cleanup journal lock failed")?;
 +        let name = stem(&self.0.device)?;
 +        private_directory(&self.0.directory, false)?;
 +        let lock = private_file(&self.0.directory.join(format!("{name}.lock")), true)
-+            .map_err(|_| "无法打开清理记录锁 / Cannot open cleanup record lock")?;
++            .map_err(|_| "Cannot open cleanup record lock")?;
 +        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
 +            return Err(
-+                "清理记录正在修改，请重试 / Cleanup records are busy; retry shortly".into(),
++                "Cleanup records are busy; retry shortly".into(),
 +            );
 +        }
 +        let mut document = read(&self.0.directory, &self.0.device)?;
 +        let result = operation(&mut document)?;
 +        document.version = 2;
 +        let bytes = serde_json::to_vec(&document)
-+            .map_err(|_| "无法编码清理记录 / Cannot encode cleanup records")?;
++            .map_err(|_| "Cannot encode cleanup records")?;
 +        if bytes.len() as u64 > LIMIT {
-+            return Err("清理记录超出大小限制 / Cleanup records exceed size limit".into());
++            return Err("Cleanup records exceed size limit".into());
 +        }
 +        let temporary = self
 +            .0
@@ -5594,7 +5624,7 @@ index 0000000..0c30c16
 +        })();
 +        if saved.is_err() {
 +            let _ = std::fs::remove_file(&temporary);
-+            return Err("无法持久保存清理记录 / Cannot durably save cleanup records".into());
++            return Err("Cannot durably save cleanup records".into());
 +        }
 +        Ok(result)
 +    }
@@ -5604,7 +5634,7 @@ index 0000000..0c30c16
 +    pub fn reserve(&self) -> Result<String, String> {
 +        self.mutate(|document| {
 +            if document.records.len() >= RECORD_LIMIT {
-+                return Err("待处理清理记录过多，请先检查 / Too many pending cleanup records; review them first".into());
++                return Err("Too many pending cleanup records; review them first".into());
 +            }
 +            let id = super::super::wire::uuid();
 +            document.records.push(Record { record_id: id.clone(), scope: self.0.scope.clone(),
@@ -5663,7 +5693,7 @@ index 0000000..0c30c16
 +                        && record.owner == self.0.owner
 +                        && record.scope == self.0.scope
 +                })
-+                .ok_or("清理记录已丢失 / Cleanup ownership record is missing")?;
++                .ok_or("Cleanup ownership record is missing")?;
 +            record.session_id = session;
 +            record.created_at_ms = created;
 +            record.recovery_policy = policy;
@@ -6469,7 +6499,7 @@ index 0000000..6e95e05
 +}
 diff --git a/src/viewer/tools/ssh.rs b/src/viewer/tools/ssh.rs
 new file mode 100644
-index 0000000..68885f0
+index 0000000..647ae9a
 --- /dev/null
 +++ b/src/viewer/tools/ssh.rs
 @@ -0,0 +1,379 @@
@@ -6516,12 +6546,12 @@ index 0000000..68885f0
 +
 +    pub fn read(path: &Path, device: &str) -> Result<Self, String> {
 +        let bytes =
-+            std::fs::read(path).map_err(|_| "无法读取 SSH 配置 / Cannot read SSH configuration")?;
++            std::fs::read(path).map_err(|_| "Cannot read SSH configuration")?;
 +        if bytes.len() > 65536 {
-+            return Err("SSH 配置过大 / SSH configuration is too large".into());
++            return Err("SSH configuration is too large".into());
 +        }
 +        let mut target: Self = serde_json::from_slice(&bytes)
-+            .map_err(|_| "SSH 配置无效 / Invalid SSH configuration")?;
++            .map_err(|_| "Invalid SSH configuration")?;
 +        target.uu_device_id = device.to_owned();
 +        target.validate()?;
 +        Ok(target)
@@ -6545,7 +6575,7 @@ index 0000000..68885f0
 +            || !atom(&self.ssh_user, false)
 +            || self.ssh_port == 0
 +        {
-+            return Err("UU 或 SSH 目标无效 / Invalid UU or SSH target".into());
++            return Err("Invalid UU or SSH target".into());
 +        }
 +        Ok(())
 +    }
@@ -6759,7 +6789,7 @@ index 0000000..68885f0
 +                ));
 +            }
 +        }
-+        Err("SSH 身份检查失败或被中断 / SSH identity verification failed or was interrupted".into())
++        Err("SSH identity verification failed or was interrupted".into())
 +    }
 +}
 +
@@ -6853,7 +6883,7 @@ index 0000000..68885f0
 +    }
 +}
 diff --git a/src/viewer/tools/terminal.rs b/src/viewer/tools/terminal.rs
-index 6af986b..4a818da 100644
+index 6af986b..01c902f 100644
 --- a/src/viewer/tools/terminal.rs
 +++ b/src/viewer/tools/terminal.rs
 @@ -1,10 +1,11 @@
@@ -6971,7 +7001,7 @@ index 6af986b..4a818da 100644
 +            .collect();
 +        let route = loop {
 +            let candidate = self.next_route.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
-+                |value| value.checked_add(1)).map_err(|_| "终端传输编号已用尽，请在空闲后重连 / Terminal route ids exhausted; reconnect when idle")?;
++                |value| value.checked_add(1)).map_err(|_| "Terminal route ids exhausted; reconnect when idle")?;
 +            if !remote.contains(&candidate) && !active.contains(&candidate) {
 +                break candidate;
 +            }
@@ -7053,8 +7083,17 @@ index 6af986b..4a818da 100644
      }
  }
  
+@@ -136,7 +232,7 @@ pub fn local_terminal_command(exe:&std::path::Path,path:&std::path::Path,session
+     terminal_launcher(exe,"terminal-local",path.to_str()?,session)
+ }
+ fn terminal_launcher(exe:&std::path::Path,mode:&str,id:&str,session:Option<u32>)->Option<std::process::Command>{
+-    let script = r#""$0" "$1" "$2" ${3:+"$3"} || { printf '\n终端连接失败，按回车关闭'; read _; }"#;
++    let script = r#""$0" "$1" "$2" ${3:+"$3"} || { printf '\nTerminal connection failed. Press Enter to close.'; read _; }"#;
+     let inner = ["sh", "-c", script, &exe.to_string_lossy(), mode, id].map(str::to_owned);
+     let mut inner = inner.to_vec();
+     if let Some(id) = session { inner.push(id.to_string()); }
 diff --git a/src/viewer/tools/terminal_ipc.rs b/src/viewer/tools/terminal_ipc.rs
-index addf567..2ed8a33 100644
+index addf567..9c64ee2 100644
 --- a/src/viewer/tools/terminal_ipc.rs
 +++ b/src/viewer/tools/terminal_ipc.rs
 @@ -1,59 +1,741 @@
@@ -7442,7 +7481,7 @@ index addf567..2ed8a33 100644
 +                },
 +                Some((mut socket,recover))=stopping.recv()=>{
 +                    if live.load(std::sync::atomic::Ordering::SeqCst)!=0 {
-+                        let _=write(&mut socket,&Message::Failure("仍有本地客户端正在使用连接；请先关闭对应终端或会话 / Local clients are still using this connection; close their terminals or sessions first".into())).await;
++                        let _=write(&mut socket,&Message::Failure("Local clients are still using this connection; close their terminals or sessions first".into())).await;
 +                        continue;
 +                    }
 +                    let cleanups=registry.entries();
@@ -7570,7 +7609,7 @@ index addf567..2ed8a33 100644
 +            // Keep attachment creation excluded until closed clients are notified.
 +            let group_guard=opening.lock().await;
 +            let result=async {
-+                let registry=registry.as_ref().ok_or("分组会话需要带归属的后台 / Grouped sessions require a scoped broker")?;
++                let registry=registry.as_ref().ok_or("Grouped sessions require a scoped broker")?;
 +                match request {
 +                    super::groups::Request::SessionNew{name}=>registry.groups.create(name),
 +                    super::groups::Request::SessionList=>Ok(registry.groups.list()),
@@ -7713,18 +7752,18 @@ index addf567..2ed8a33 100644
 +    let mut group_identity=None;
 +    let opened=async {
 +        if let Some(name)=&creation_group {
-+            group_identity=Some(registry.as_ref().ok_or("会话管理服务不可用 / Session service unavailable")?.groups.prepare_terminal(name,creation_label.as_deref())?);
++            group_identity=Some(registry.as_ref().ok_or("Session service unavailable")?.groups.prepare_terminal(name,creation_label.as_deref())?);
 +        }
 +        if let Some(selector)=&attachment_selector {
-+            let name=attachment_group.as_deref().ok_or("缺少会话名称 / Missing session name")?;
-+            session=Some(registry.as_ref().ok_or("会话管理服务不可用 / Session service unavailable")?.groups.resolve_terminal(name,selector)?.terminal_id);
++            let name=attachment_group.as_deref().ok_or("Missing session name")?;
++            session=Some(registry.as_ref().ok_or("Session service unavailable")?.groups.resolve_terminal(name,selector)?.terminal_id);
 +        }
 +        if let Some(name)=&attachment_group {
 +            let groups = &registry.as_ref().ok_or("Session service unavailable")?.groups;
 +            let id = session.ok_or("Missing terminal id")?;
 +            if let Some((group_id, stamp)) = &expected {
 +                if groups.identity(name)? != *group_id || groups.resolve_terminal(name, &id.to_string())?.created_at_ms != *stamp {
-+                    return Err("终端身份已变化 / Terminal identity changed".into());
++                    return Err("Terminal identity changed".into());
 +                }
 +            }
 +            groups.validate_attachment(name, id, &t.list_sessions().await?)?;
@@ -7737,7 +7776,7 @@ index addf567..2ed8a33 100644
 +            return Err("Terminal session already attached locally or invalid".to_owned())
 +        }
 +        if registry.is_some() && active.lock().unwrap().contains_key(&0) {
-+            return Err("该目标的终端帧地址为 0，暂不支持此连接上并发终端会话 / This target uses terminal frame address 0; concurrent terminal sessions on this connection are not yet supported".into())
++            return Err("This target uses terminal frame address 0; concurrent terminal sessions on this connection are not yet supported".into())
 +        }
 +        let mut before=Vec::new();
 +        if let Some(registry)=&registry {
@@ -7816,8 +7855,8 @@ index addf567..2ed8a33 100644
 +        let created_at_ms = cleanup.creation_time();
 +        let preserved=async {
 +            if let Some(name)=&creation_group {
-+                terminal_name=Some(registry.as_ref().ok_or("会话管理服务不可用 / Session service unavailable")?.groups.add_named(name,group_identity.as_deref().ok_or("缺少会话身份 / Missing session identity")?,
-+                    cleanup.owned().ok_or("缺少终端身份 / Missing terminal identity")?,cleanup.creation_time().ok_or("无法确认终端创建时间 / Terminal creation time unavailable")?,creation_label.as_deref())?);
++                terminal_name=Some(registry.as_ref().ok_or("Session service unavailable")?.groups.add_named(name,group_identity.as_deref().ok_or("Missing session identity")?,
++                    cleanup.owned().ok_or("Missing terminal identity")?,cleanup.creation_time().ok_or("Terminal creation time unavailable")?,creation_label.as_deref())?);
 +            }
 +            cleanup.preserve().await
 +        }.await;
@@ -8055,7 +8094,7 @@ index addf567..2ed8a33 100644
 +                created_at_ms: expected["created_at_ms"].as_u64().ok_or("Missing terminal timestamp")?,
 +            }
 +        } else if let Some(terminal)=selector {Message::AttachNamedTerminal{name,terminal,cols:c,rows:r}}
-+        else{Message::AttachTerminal{name,terminal_id:session.ok_or("缺少终端编号 / Missing terminal id")?,cols:c,rows:r}}
++        else{Message::AttachTerminal{name,terminal_id:session.ok_or("Missing terminal id")?,cols:c,rows:r}}
 +    }else{Message::Open{session,cols:c,rows:r}};
 +    let mut socket = UnixStream::connect(path).await.map_err(|error| {
 +        if expected.is_some() && matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) {
@@ -9805,7 +9844,7 @@ index 3696fe4..a1c75e1 100644
 +    server.await.unwrap();
 +}
 diff --git a/src/viewer_main.rs b/src/viewer_main.rs
-index e929cf4..047623c 100644
+index e929cf4..71e4f92 100644
 --- a/src/viewer_main.rs
 +++ b/src/viewer_main.rs
 @@ -4,6 +4,8 @@
@@ -9823,7 +9862,7 @@ index e929cf4..047623c 100644
  use std::time::Duration;
 -
 -const HELP:&str="Experimental native viewer.\n  uuremote-viewer ui   (GTK window: sign-in, devices, sessions) Desktop UI requires viewer-sdl (decodes with the ffmpeg CLI, or FFmpeg 6.x libraries with viewer-ffmpeg).\n  uuremote-viewer power DEVICE reboot|shutdown\n  uuremote-viewer type DEVICE [options]   (secret from UU_INPUT_ENV or stdin; reuses running viewer)\n    options: --delay-ms MS --omit-last N --snapshot PATH --dry-run --new-session\n  uuremote-viewer unbind DEVICE [--shared]   (从账号删除设备 / remove a device from the account)\n  uuremote-viewer terminal DEVICE [SESSION]\n  uuremote-viewer files DEVICE ls PATH | get REMOTE LOCAL | put LOCAL REMOTE\n  uuremote-viewer portmap DEVICE LOCAL_PORT HOST PORT\n  uuremote-viewer files-ui|portmap-ui|terminal-ui DEVICE NAME   (GTK tool windows)\n  uuremote-viewer login [--no-gui]\n  uuremote-viewer devices METHOD ARRAY_POINTER ID_POINTER NAME_POINTER\n  uuremote-viewer assist CONNECT_ID   (验证码从 stdin 读取一行)\n  uuremote-viewer connect DEVICE true|false SHAPE_JSON echo|manual raw|legacy [--view-only]\nVideo: UU_VIEWER_CODEC=h264 forces H.264; UU_VIEWER_CHROMA=444 requests true color (default 4:2:0).\nAudio: UU_VIEWER_AUDIO=0 disables playback. UU_VIEWER_VIEW_ONLY=1 disables desktop input.\nDevice-list method/JSON pointers and compatibility shape require verified operator configuration.\nQR login reuses the sibling uuremote-server login command. Never run login in a captured log.\nEcho readiness is transport observation only; desktop sessions send one sendVideoTrack RPC (like the official iPhone viewer).";
-+const HELP:&str="Experimental native viewer.\n  uuremote-viewer ui   (GTK window: sign-in, devices, sessions) Desktop UI requires viewer-sdl (decodes with the ffmpeg CLI, or FFmpeg 6.x libraries with viewer-ffmpeg).\n  uuremote-viewer power DEVICE reboot|shutdown\n  uuremote-viewer type DEVICE [options]   (secret from UU_INPUT_ENV or stdin; reuses running viewer)\n    options: --delay-ms MS --omit-last N --snapshot PATH --dry-run --new-session\n  uuremote-viewer unbind DEVICE [--shared]   (从账号删除设备 / remove a device from the account)\n  uuremote-viewer terminal DEVICE [SESSION]\n  uuremote-viewer terminal-list DEVICE\n  uuremote-viewer terminal-kill DEVICE SESSION...\n  uuremote-viewer files DEVICE ls PATH | get REMOTE LOCAL | put LOCAL REMOTE\n  uuremote-viewer portmap DEVICE LOCAL_PORT HOST PORT\n  uuremote-viewer files-ui|portmap-ui|terminal-ui DEVICE NAME   (GTK tool windows)\n  uuremote-viewer login [--no-gui]\n  uuremote-viewer devices METHOD ARRAY_POINTER ID_POINTER NAME_POINTER\n  uuremote-viewer assist CONNECT_ID   (验证码从 stdin 读取一行)\n  uuremote-viewer connect DEVICE true|false SHAPE_JSON echo|manual raw|legacy [--view-only]\nVideo: UU_VIEWER_CODEC=h264 forces H.264; UU_VIEWER_CHROMA=444 requests true color (default 4:2:0).\nAudio: UU_VIEWER_AUDIO=0 disables playback. UU_VIEWER_VIEW_ONLY=1 disables desktop input.\nDevice-list method/JSON pointers and compatibility shape require verified operator configuration.\nQR login reuses the sibling uuremote-server login command. Never run login in a captured log.\nEcho readiness is transport observation only; desktop sessions send one sendVideoTrack RPC (like the official iPhone viewer).";
++const HELP:&str="Experimental native viewer.\n  uuremote-viewer ui   (GTK window: sign-in, devices, sessions) Desktop UI requires viewer-sdl (decodes with the ffmpeg CLI, or FFmpeg 6.x libraries with viewer-ffmpeg).\n  uuremote-viewer power DEVICE reboot|shutdown\n  uuremote-viewer type DEVICE [options]   (secret from UU_INPUT_ENV or stdin; reuses running viewer)\n    options: --delay-ms MS --omit-last N --snapshot PATH --dry-run --new-session\n  uuremote-viewer unbind DEVICE [--shared]   (remove a device from the account)\n  uuremote-viewer terminal DEVICE [SESSION]\n  uuremote-viewer terminal-list DEVICE\n  uuremote-viewer terminal-kill DEVICE SESSION...\n  uuremote-viewer files DEVICE ls PATH | get REMOTE LOCAL | put LOCAL REMOTE\n  uuremote-viewer portmap DEVICE LOCAL_PORT HOST PORT\n  uuremote-viewer files-ui|portmap-ui|terminal-ui DEVICE NAME   (GTK tool windows)\n  uuremote-viewer login [--no-gui]\n  uuremote-viewer devices METHOD ARRAY_POINTER ID_POINTER NAME_POINTER\n  uuremote-viewer assist CONNECT_ID   (read one verification code from stdin)\n  uuremote-viewer connect DEVICE true|false SHAPE_JSON echo|manual raw|legacy [--view-only]\nVideo: UU_VIEWER_CODEC=h264 forces H.264; UU_VIEWER_CHROMA=444 requests true color (default 4:2:0).\nAudio: UU_VIEWER_AUDIO=0 disables playback. UU_VIEWER_VIEW_ONLY=1 disables desktop input.\nDevice-list method/JSON pointers and compatibility shape require verified operator configuration.\nQR login reuses the sibling uuremote-server login command. Never run login in a captured log.\nEcho readiness is transport observation only; desktop sessions send one sendVideoTrack RPC (like the official iPhone viewer).";
  const DEFAULT_SHAPE:&str=r#"{"capture_type":1,"platform":3,"client_version":"4.42.0","width":1920,"height":1080,"fps":60,"chroma":1,
   "decoders":[{"fps":60,"codec":1,"width":3840,"height":2160,"chroma":1}],"display_modes":[[1920,1080,60]],
   "displays":[{"id":1,"fps":60,"type":0,"hdr":0}],
@@ -9907,8 +9946,8 @@ index e929cf4..047623c 100644
 -            login_command(&executable,&args[1..]).await
 +            #[cfg(all(feature="headless-tools",target_os="linux"))] {
 +                use std::io::IsTerminal;
-+                if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal(){return Err("请在自己的交互终端运行 uu login，登录码不可写入日志 / Run uu login in your own interactive terminal; login codes must not be captured in logs".into())}
-+                let fd=std::env::var("UU_CONNECTION_LOCK_FD").ok().and_then(|value|value.parse::<i32>().ok()).filter(|fd|*fd>=3).ok_or("请通过 uu login 登录 / Start sign-in with uu login")?;
++                if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal(){return Err("Run uu login in your own interactive terminal; login codes must not be captured in logs".into())}
++                let fd=std::env::var("UU_CONNECTION_LOCK_FD").ok().and_then(|value|value.parse::<i32>().ok()).filter(|fd|*fd>=3).ok_or("Start sign-in with uu login")?;
 +                let _lock=inherited_connection_lock(fd)?;
 +                return login::run(false).await;
 +            }
@@ -9922,8 +9961,8 @@ index e929cf4..047623c 100644
 +        Some("device-list-json") if args.len()==1=> {
 +            let api=api()?;
 +            let data=tokio::time::timeout(Duration::from_secs(15),api.device_list()).await
-+                .map_err(|_|"UU 设备查询超时 / UU device query timed out")?
-+                .map_err(|_|"UU 设备查询失败，请检查登录状态 / UU device query failed; check sign-in")?;
++                .map_err(|_|"UU device query timed out")?
++                .map_err(|_|"UU device query failed; check sign-in")?;
 +            println!("{}",serde_json::json!(viewer::devices::rows(&data)?));
 +            Ok(())
 +        }
@@ -9936,7 +9975,7 @@ index e929cf4..047623c 100644
 +            let directory=std::path::Path::new(&args[1]).join("cleanup");
 +            let records=viewer::tools::recovery::Journal::inspect(&directory,&args[2])?;
 +            if !records["records"].as_array().is_some_and(|rows|rows.iter().any(|row|row["record_id"]==args[3])) {
-+                return Err("清理记录不存在 / Cleanup record does not exist".into());
++                return Err("Cleanup record does not exist".into());
 +            }
 +            let journal=viewer::tools::recovery::Journal::open(&directory,&args[2],"local-review","local-review")?;
 +            journal.forget(&args[3])?;
@@ -10081,7 +10120,7 @@ index e929cf4..047623c 100644
 +    // still owns the protocol worker, so even an outer signaling error cannot
 +    // skip KILL for the remote shell created by this invocation.
 +    let files_cleaned=file_registry.finish().await;
-+    let result=if files_cleaned{result}else{Err("文件传输清理未确认 / File transfer cleanup unconfirmed".into())};
++    let result=if files_cleaned{result}else{Err("File transfer cleanup unconfirmed".into())};
 +    let mut cleanups=vec![cleanup];
 +    cleanups.extend(registry.entries());
 +    let mut pending=Vec::new();
